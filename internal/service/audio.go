@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -16,8 +17,6 @@ const speechCacheMaxBytes = 4 << 20
 // AudioService exposes ChatGPT 官网的语音能力（TTS / STT）为标准 OpenAI 音频接口。
 type AudioService struct {
 	accounts *AccountService
-	logs     *LogService
-	proxy    *ProxyService
 	config   *config.Config
 	cacheMu  sync.Mutex
 	cache    map[string]cachedSpeech
@@ -29,8 +28,8 @@ type cachedSpeech struct {
 	ExpiresAt   time.Time
 }
 
-func NewAudioService(accounts *AccountService, logs *LogService, proxy *ProxyService, config *config.Config) *AudioService {
-	return &AudioService{accounts: accounts, logs: logs, proxy: proxy, config: config, cache: map[string]cachedSpeech{}}
+func NewAudioService(accounts *AccountService, config *config.Config) *AudioService {
+	return &AudioService{accounts: accounts, config: config, cache: map[string]cachedSpeech{}}
 }
 
 // 合成一次要经过一轮上游对话，同一段文本重复合成就没必要再跑一遍。
@@ -71,14 +70,13 @@ type SpeechRequest struct {
 }
 
 // Speech 把文本合成为语音，返回音频字节与 Content-Type。
-func (s *AudioService) Speech(ctx context.Context, request SpeechRequest, callLog *CallLog) ([]byte, string, error) {
+func (s *AudioService) Speech(ctx context.Context, request SpeechRequest) ([]byte, string, error) {
 	voice, err := chatgpt.ResolveSpeechVoice(request.Voice)
 	if err != nil {
 		return nil, "", err
 	}
 	cacheKey := request.Input + "\x00" + voice + "\x00" + request.Format
 	if data, contentType, ok := s.cachedSpeech(cacheKey); ok {
-		callLog.Add("命中语音缓存", nil)
 		return data, contentType, nil
 	}
 	token, err := s.accounts.TextTokenForModel(ctx, nil, nil, "auto")
@@ -89,23 +87,20 @@ func (s *AudioService) Speech(ctx context.Context, request SpeechRequest, callLo
 	if err != nil {
 		return nil, "", err
 	}
-	if account.Email != nil {
-		callLog.Update(map[string]any{"account_email": *account.Email})
-	}
-	callLog.Add("已选择上游账号", map[string]any{"account_email": account.Email})
-	client := chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithAccountID(account.AccountID)
+	client := chatgpt.NewOpenAIBackendAPI(token, s.config).WithAccountID(account.AccountID)
 	started := time.Now()
 	data, contentType, err := client.Speak(ctx, request.Input, voice, request.Format)
 	if err != nil {
+		slog.Warn("speech synthesis failed", "account", account.Email, "error", err)
 		return nil, "", err
 	}
-	callLog.Add("上游返回音频", map[string]any{"elapsed_ms": time.Since(started).Milliseconds(), "bytes": len(data)})
+	slog.Debug("speech synthesis completed", "account", account.Email, "elapsed_ms", time.Since(started).Milliseconds(), "bytes", len(data))
 	s.storeSpeech(cacheKey, data, contentType)
 	return data, contentType, nil
 }
 
 // Transcribe 把音频转写为文本。
-func (s *AudioService) Transcribe(ctx context.Context, data []byte, filename string, contentType string, callLog *CallLog) (string, error) {
+func (s *AudioService) Transcribe(ctx context.Context, data []byte, filename string, contentType string) (string, error) {
 	token, err := s.accounts.TextTokenForModel(ctx, nil, nil, "auto")
 	if err != nil {
 		return "", err
@@ -114,10 +109,6 @@ func (s *AudioService) Transcribe(ctx context.Context, data []byte, filename str
 	if err != nil {
 		return "", err
 	}
-	if account.Email != nil {
-		callLog.Update(map[string]any{"account_email": *account.Email})
-	}
-	callLog.Add("已选择上游账号", map[string]any{"account_email": account.Email})
-	client := chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithAccountID(account.AccountID)
+	client := chatgpt.NewOpenAIBackendAPI(token, s.config).WithAccountID(account.AccountID)
 	return client.Transcribe(ctx, data, filename, contentType)
 }

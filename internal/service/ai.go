@@ -13,9 +13,9 @@ import (
 	"image/color"
 	"image/draw"
 	"image/png"
+	"log/slog"
 	"math"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,12 +31,11 @@ type AIService struct {
 	accounts *AccountService
 	catalog  *CatalogService
 	images   *ImageService
-	logs     *LogService
-	proxy    *ProxyService
 	config   *config.Config
 	cacheMu  sync.Mutex
 	cache    map[string]cachedProtocol
 }
+
 type cachedProtocol struct {
 	Value     json.RawMessage
 	ExpiresAt time.Time
@@ -51,8 +50,6 @@ type ImageRequest struct {
 	ResponseFormat string
 	BaseURL        string
 	Stream         bool
-	HistoryID      *int64
-	TurnID         *int64
 	Images         [][]byte
 	ImageNames     []string
 	ImageMIMEs     []string
@@ -60,11 +57,13 @@ type ImageRequest struct {
 	MaskNames      []string
 	MaskMIMEs      []string
 }
+
 type ImageResult struct {
 	B64           string
 	URL           string
 	RevisedPrompt string
 }
+
 type ImageError struct {
 	Err            error
 	Status         int
@@ -77,15 +76,14 @@ type ImageError struct {
 
 func (e *ImageError) Error() string { return e.Err.Error() }
 
-func NewAIService(accounts *AccountService, catalog *CatalogService, images *ImageService, logs *LogService, proxy *ProxyService, config *config.Config) *AIService {
-	return &AIService{accounts: accounts, catalog: catalog, images: images, logs: logs, proxy: proxy, config: config, cache: map[string]cachedProtocol{}}
+func NewAIService(accounts *AccountService, catalog *CatalogService, images *ImageService, config *config.Config) *AIService {
+	return &AIService{accounts: accounts, catalog: catalog, images: images, config: config, cache: map[string]cachedProtocol{}}
 }
 
-func (s *AIService) Text(ctx context.Context, modelName string, messages []map[string]any, effort string, search bool, delta func(string) error, callLog *CallLog) (string, error) {
+func (s *AIService) Text(ctx context.Context, modelName string, messages []map[string]any, effort string, search bool, delta func(string) error) (string, error) {
 	if modelName == "" {
 		modelName = s.config.DefaultModel
 	}
-	callLog.Update(map[string]any{"model": modelName})
 	backendModel := modelName
 	if search {
 		backendModel = s.config.DefaultModel
@@ -98,13 +96,6 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 		if err != nil {
 			return "", err
 		}
-	}
-	if plans := callLog.identity.Plans; len(plans) > 0 {
-		allowed := map[string]bool{}
-		for _, plan := range plans {
-			allowed[plan] = accountTypes == nil || accountTypes[plan]
-		}
-		accountTypes = allowed
 	}
 	attempted, conversationID, email := map[string]bool{}, "", ""
 	for {
@@ -123,11 +114,8 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 		if account.Email != nil {
 			email = *account.Email
 		}
-		callLog.Update(map[string]any{"account_email": email})
-		callLog.Add("已选择上游账号", map[string]any{"account_email": email})
-		client := chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithAccountID(account.AccountID)
+		client := chatgpt.NewOpenAIBackendAPI(token, s.config).WithAccountID(account.AccountID)
 		emitted := false
-		callLog.Add("开始准备上游请求", map[string]any{"model": backendModel, "thinking_effort": effort, "search": search})
 		raw, clean := "", ""
 		conversationID, err = client.StartConversation(ctx, messages, backendModel, effort, nil, search, func(value string) error {
 			emitted = true
@@ -157,7 +145,7 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 			break
 		}
 		s.accounts.RecordTextError(ctx, token, err)
-		callLog.Add("上游调用失败", map[string]any{"error": err.Error(), "response_started": emitted})
+		slog.Warn("upstream text failed", "account", email, "model", backendModel, "response_started", emitted, "error", err)
 		if emitted || !invalidTokenError(err) {
 			break
 		}
@@ -166,15 +154,6 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 			continue
 		}
 		s.accounts.RemoveInvalid(ctx, token)
-	}
-	if err == nil {
-		callLog.Update(map[string]any{"conversation_id": conversationID})
-		callLog.Add("上游 SSE 已完成", map[string]any{"conversation_id": conversationID, "output_chars": output.Len()})
-	}
-	if err != nil {
-		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error(), "account_email": email, "conversation_id": conversationID})
-	} else {
-		callLog.Save("调用完成", "success", map[string]any{"account_email": email, "conversation_id": conversationID})
 	}
 	return output.String(), err
 }
@@ -261,66 +240,46 @@ func (s *AIService) StoreProtocol(key string, stream bool, value any) {
 }
 
 // generateImage 选一个账号生成一张图；retryable 表示换号重试可能成功（内容违规和没有可用额度不会重试）。
-func (s *AIService) generateImage(ctx context.Context, request ImageRequest, callLog *CallLog, index int) (ImageResult, bool, error) {
-	token, err := s.accounts.ImageToken(ctx, callLog.identity.Routes, callLog.identity.Plans)
+func (s *AIService) generateImage(ctx context.Context, request ImageRequest, index int) (ImageResult, bool, error) {
+	token, err := s.accounts.ImageToken(ctx)
 	if err != nil {
 		return ImageResult{}, false, newImageError(err)
 	}
 	success := false
 	defer func() { s.accounts.ReleaseImageToken(context.Background(), token, success) }()
 	account, _ := s.accounts.Account(ctx, token)
-	codex := account.IsCodex && slices.Contains(callLog.identity.Routes, "codex")
 	email := ""
 	if account.Email != nil {
 		email = *account.Email
 	}
-	callLog.Update(map[string]any{"account_email": email})
-	callLog.Add("已选择上游账号", map[string]any{"account_email": email, "position": index})
 	var data []byte
 	conversationID := ""
-	if codex {
-		encoded := make([]string, 0, len(request.Images))
-		for _, image := range request.Images {
-			encoded = append(encoded, base64.StdEncoding.EncodeToString(image))
+	client := chatgpt.NewOpenAIBackendAPI(token, s.config).WithAccountID(account.AccountID)
+	content := []any{map[string]any{"type": "text", "text": imagePrompt(request.Prompt, request.Size, request.Quality)}}
+	for imageIndex, image := range request.Images {
+		content = append(content, map[string]any{"type": "image", "data": image, "name": imageValue(request.ImageNames, imageIndex, "image.png"), "mime": imageValue(request.ImageMIMEs, imageIndex, "image/png")})
+	}
+	message := map[string]any{"role": "user", "content": content}
+	if settings := imageGenerationSettings(request.Size); settings != nil {
+		message["image_generation_settings"] = settings
+	}
+	policyText := strings.Builder{}
+	conversationID, err = client.StartConversation(ctx, []map[string]any{message}, s.config.DefaultModel, "", []string{"picture_v2"}, false, func(value string) error {
+		policyText.WriteString(value)
+		return nil
+	})
+	if err == nil && policyText.Len() > 0 {
+		// 生成图片后助手也会附带说明文字，只有会话里没有图片时才视为拒绝
+		var ids []string
+		if ids, err = client.ImageIDs(ctx, conversationID); err == nil && len(ids) == 0 {
+			err = &ImageError{Err: errors.New(policyText.String()), Status: 400, Type: "invalid_request_error", Code: "content_policy_violation"}
 		}
-		callLog.Add("请求 Codex 图片生成", map[string]any{"position": index})
-		data, err = chatgpt.NewCodexAPI(token, chatgpt.CodexBaseURL, account.Proxy, s.proxy).WithAccountID(account.AccountID).StartImageGen(ctx, request.Prompt, s.config.Image.CodexModel, s.config.Image.CodexImageModel, encoded, defaultString(request.Size, "2048x2048"), defaultString(request.Quality, "auto"))
+	}
+	if err == nil {
+		var ids []string
+		ids, err = client.PollImages(ctx, conversationID)
 		if err == nil {
-			callLog.Add("Codex 图片生成完成", map[string]any{"position": index})
-		}
-	} else {
-		client := chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithAccountID(account.AccountID)
-		callLog.Add("请求上游对话", map[string]any{"position": index, "model": s.config.DefaultModel})
-		content := []any{map[string]any{"type": "text", "text": imagePrompt(request.Prompt, request.Size, request.Quality)}}
-		for imageIndex, image := range request.Images {
-			content = append(content, map[string]any{"type": "image", "data": image, "name": imageValue(request.ImageNames, imageIndex, "image.png"), "mime": imageValue(request.ImageMIMEs, imageIndex, "image/png")})
-		}
-		message := map[string]any{"role": "user", "content": content}
-		if settings := imageGenerationSettings(request.Size); settings != nil {
-			message["image_generation_settings"] = settings
-		}
-		policyText := strings.Builder{}
-		conversationID, err = client.StartConversation(ctx, []map[string]any{message}, s.config.DefaultModel, "", []string{"picture_v2"}, false, func(value string) error {
-			policyText.WriteString(value)
-			return nil
-		})
-		if err == nil && policyText.Len() > 0 {
-			// 生成图片后助手也会附带说明文字，只有会话里没有图片时才视为拒绝
-			var ids []string
-			if ids, err = client.ImageIDs(ctx, conversationID); err == nil && len(ids) == 0 {
-				err = &ImageError{Err: errors.New(policyText.String()), Status: 400, Type: "invalid_request_error", Code: "content_policy_violation"}
-			}
-		}
-		if err == nil {
-			callLog.Update(map[string]any{"conversation_id": conversationID})
-			callLog.Add("上游对话已结束", map[string]any{"conversation_id": conversationID, "position": index})
-			callLog.Add("开始轮询上游图片", map[string]any{"conversation_id": conversationID, "position": index})
-			var ids []string
-			ids, err = client.PollImages(ctx, conversationID)
-			if err == nil {
-				callLog.Add("获取到上游图片", map[string]any{"conversation_id": conversationID, "image_ids": ids, "position": index})
-				data, err = client.Download(ctx, conversationID, ids[0])
-			}
+			data, err = client.Download(ctx, conversationID, ids[0])
 		}
 	}
 	if err != nil {
@@ -335,24 +294,20 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 		return ImageResult{}, true, imageErr
 	}
 	result := ImageResult{B64: base64.StdEncoding.EncodeToString(data), URL: stored.URL, RevisedPrompt: request.Prompt}
-	callLog.Add("图片已保存", map[string]any{"position": index, "url": stored.URL})
 	success = true
+	slog.Debug("image generated", "position", index, "account", email, "url", stored.URL)
 	return result, false, nil
 }
 
-func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *CallLog) ([]ImageResult, error) {
+func (s *AIService) Images(ctx context.Context, request ImageRequest) ([]ImageResult, error) {
 	if request.Model == "" || request.Model == "auto" {
 		request.Model = s.config.ImageModelName
 	}
 	if !s.IsImageModel(request.Model) {
-		err := newImageError(fmt.Errorf("unsupported image model, supported models: %s", s.config.ImageModelName))
-		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
-		return nil, err
+		return nil, newImageError(fmt.Errorf("unsupported image model, supported models: %s", s.config.ImageModelName))
 	}
 	if request.Count < 1 || request.Count > 4 {
-		err := errors.New("n must be between 1 and 4")
-		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
-		return nil, err
+		return nil, errors.New("n must be between 1 and 4")
 	}
 	if s.config.BaseURL != "" {
 		request.BaseURL = s.config.BaseURL
@@ -366,7 +321,7 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 		go func(index int) {
 			defer wait.Done()
 			for attempt := 0; ; attempt++ {
-				result, retryable, err := s.generateImage(ctx, request, callLog, index)
+				result, retryable, err := s.generateImage(ctx, request, index)
 				if err == nil {
 					results[index] = result
 					return
@@ -375,26 +330,15 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 					errs <- err
 					return
 				}
-				callLog.Add("更换账号重试", map[string]any{"position": index, "attempt": attempt + 1, "error": err.Error()})
+				slog.Warn("retrying image generation with next account", "position", index, "attempt", attempt+1, "error", err)
 			}
 		}(index)
 	}
 	wait.Wait()
 	close(errs)
 	if err := <-errs; err != nil {
-		detail := map[string]any{"error": err.Error()}
-		var imageErr *ImageError
-		if errors.As(err, &imageErr) {
-			detail["account_email"], detail["conversation_id"] = imageErr.AccountEmail, imageErr.ConversationID
-		}
-		callLog.Save("调用失败", "failed", detail)
 		return nil, err
 	}
-	urls := make([]string, 0, len(results))
-	for _, result := range results {
-		urls = append(urls, result.URL)
-	}
-	callLog.Save("调用完成", "success", map[string]any{"urls": urls})
 	return results, nil
 }
 
@@ -507,12 +451,7 @@ func imageGenerationSettings(size string) map[string]any {
 	}
 	return map[string]any{"aspect_ratio": best, "image_count": 1}
 }
-func defaultString(value string, fallback string) string {
-	if value == "" {
-		return fallback
-	}
-	return value
-}
+
 func NewID(prefix string) string {
 	return prefix + strings.ReplaceAll(fmt.Sprint(time.Now().UnixNano()), "-", "")
 }

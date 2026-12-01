@@ -23,7 +23,7 @@ func TestPrepareManyImagesIntegration(t *testing.T) {
 		t.Skip("set TEST_CHATGPT_ACCESS_TOKEN to run upstream integration tests")
 	}
 	cfg := &config.Config{DefaultModel: "auto", Image: config.ImageSettings{PollTimeoutSeconds: 120, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10}}
-	client := NewOpenAIBackendAPI(token, "", prepareProvider{}, cfg)
+	client := NewOpenAIBackendAPI(token, cfg)
 	ctx := context.Background()
 	ids := make([]string, 0, 3)
 	for index, value := range []color.RGBA{{255, 64, 64, 255}, {64, 255, 64, 255}, {64, 64, 255, 255}} {

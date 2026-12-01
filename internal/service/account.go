@@ -9,25 +9,33 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/basketikun/chatgpt2api/internal/config"
 	"github.com/basketikun/chatgpt2api/internal/repository"
 	chatgpt "github.com/basketikun/chatgpt2api/internal/upstream"
 )
 
-const codexClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
+const (
+	openAIAuthBase  = "https://auth.openai.com"
+	openAIUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"
+)
 
 type AccountService struct {
-	repo  *repository.Repository
-	proxy *ProxyService
+	repo   *repository.Repository
+	config *config.Config
+	client *http.Client
 }
 
-func NewAccountService(repo *repository.Repository, proxy *ProxyService) *AccountService {
-	return &AccountService{repo: repo, proxy: proxy}
+func NewAccountService(repo *repository.Repository, config *config.Config) *AccountService {
+	return &AccountService{
+		repo:   repo,
+		config: config,
+		client: &http.Client{Timeout: 60 * time.Second},
+	}
 }
 
 func (s *AccountService) List(ctx context.Context, page int, pageSize int, query string, accountType string, status string) ([]repository.Account, int64, []string, error) {
@@ -89,6 +97,7 @@ func (s *AccountService) Summary(ctx context.Context) (map[string]int64, error) 
 	}
 	return result, nil
 }
+
 func (s *AccountService) Account(ctx context.Context, token string) (repository.Account, error) {
 	return s.repo.AccountByEmail(ctx, tokenEmail(token))
 }
@@ -141,16 +150,16 @@ func (s *AccountService) RecordTextError(ctx context.Context, token string, err 
 	s.recordRefreshError(ctx, token, err.Error())
 }
 
-func (s *AccountService) ImageToken(ctx context.Context, routes []string, plans []string) (string, error) {
+func (s *AccountService) ImageToken(ctx context.Context) (string, error) {
 	attempted := map[string]bool{}
 	for attempts := 0; attempts < 20; {
-		concurrency := max(1, s.proxy.config.Image.AccountConcurrency)
-		selected, acquired, err := s.repo.AcquireImageAccount(ctx, routes, plans, concurrency, attempted)
+		concurrency := max(1, s.config.Image.AccountConcurrency)
+		selected, acquired, err := s.repo.AcquireImageAccount(ctx, concurrency, attempted)
 		if err != nil {
 			return "", err
 		}
 		if !acquired {
-			available, err := s.repo.ImageAccountAvailable(ctx, routes, plans, attempted)
+			available, err := s.repo.ImageAccountAvailable(ctx, attempted)
 			if err != nil {
 				return "", err
 			}
@@ -167,7 +176,7 @@ func (s *AccountService) ImageToken(ctx context.Context, routes []string, plans 
 		attempts++
 		attempted[*selected.Email] = true
 		account, err := s.remoteInfo(ctx, selected.AccessToken)
-		if err == nil && account.Status == "正常" && account.Quota > 0 && (account.IsCodex || slices.Contains(routes, "web")) && (len(plans) == 0 || slices.Contains(plans, account.Type)) {
+		if err == nil && account.Status == "正常" && account.Quota > 0 {
 			return account.AccessToken, nil
 		}
 		s.repo.ReleaseImageAccountByID(ctx, selected.ID)
@@ -268,10 +277,14 @@ func (s *AccountService) refreshToken(ctx context.Context, item repository.Accou
 		return item.AccessToken, nil
 	}
 	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {item.RefreshToken}, "client_id": {clientID}}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, openAIAuthBase+"/oauth/token", strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, openAIAuthBase+"/oauth/token", strings.NewReader(form.Encode()))
+	if err != nil {
+		s.recordRefreshError(ctx, item.AccessToken, err.Error())
+		return item.AccessToken, nil
+	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("User-Agent", openAIUserAgent)
-	response, err := s.proxy.Client(item.Proxy, false, false).Do(req)
+	response, err := s.client.Do(req)
 	if err != nil {
 		s.recordRefreshError(ctx, item.AccessToken, err.Error())
 		return item.AccessToken, nil
@@ -330,7 +343,7 @@ func (s *AccountService) remoteInfo(ctx context.Context, token string) (reposito
 	if err != nil {
 		return repository.Account{}, err
 	}
-	remaining, resetAfter, err := chatgpt.NewOpenAIBackendAPI(active, item.Proxy, s.proxy, s.proxy.config).WithAccountID(item.AccountID).QuotaInfo(ctx)
+	remaining, resetAfter, err := chatgpt.NewOpenAIBackendAPI(active, s.config).WithAccountID(item.AccountID).QuotaInfo(ctx)
 	if err != nil && invalidTokenError(err) {
 		refreshed, _ := s.refreshToken(ctx, item, true)
 		if refreshed != active {
@@ -338,7 +351,7 @@ func (s *AccountService) remoteInfo(ctx context.Context, token string) (reposito
 			if err != nil {
 				return repository.Account{}, err
 			}
-			remaining, resetAfter, err = chatgpt.NewOpenAIBackendAPI(refreshed, item.Proxy, s.proxy, s.proxy.config).WithAccountID(item.AccountID).QuotaInfo(ctx)
+			remaining, resetAfter, err = chatgpt.NewOpenAIBackendAPI(refreshed, s.config).WithAccountID(item.AccountID).QuotaInfo(ctx)
 			active = refreshed
 		}
 	}
@@ -366,6 +379,7 @@ func itemTokens(items []repository.Account) []string {
 	}
 	return result
 }
+
 func tokenClaims(token string) map[string]any {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
@@ -379,17 +393,20 @@ func tokenClaims(token string) map[string]any {
 	json.Unmarshal(data, &result)
 	return result
 }
+
 func tokenEmail(token string) string {
 	profile, _ := tokenClaims(token)["https://api.openai.com/profile"].(map[string]any)
 	email, _ := profile["email"].(string)
 	return email
 }
+
 func tokenID(token string) string {
 	if len(token) < 12 {
 		return "token"
 	}
 	return token[:6] + "..." + token[len(token)-4:]
 }
+
 func stringPointer(value string) *string { return &value }
 
 func (s *AccountService) recordRefreshError(ctx context.Context, token string, message string) {
@@ -397,7 +414,7 @@ func (s *AccountService) recordRefreshError(ctx context.Context, token string, m
 }
 
 func (s *AccountService) RemoveInvalid(ctx context.Context, token string) {
-	if s.proxy.config.Account.AutoRemoveInvalid {
+	if s.config.Account.AutoRemoveInvalid {
 		s.Delete(ctx, []string{token})
 		return
 	}
@@ -470,9 +487,6 @@ func mergeImportedAccount(current repository.Account, incoming repository.Accoun
 	if incoming.Quota == 0 {
 		incoming.Quota = current.Quota
 	}
-	if incoming.Proxy == "" {
-		incoming.Proxy = current.Proxy
-	}
 	if incoming.Remaining == 0 {
 		incoming.Remaining = current.Remaining
 	}
@@ -517,7 +531,6 @@ func applyTokenClaims(item *repository.Account) error {
 	if json.Unmarshal(payload, &claims) != nil {
 		return errors.New("access_token 声明解析失败")
 	}
-	item.IsCodex = claims["client_id"] == codexClientID
 	auth, ok := claims["https://api.openai.com/auth"].(map[string]any)
 	if !ok {
 		return errors.New("access_token 缺少账号声明")

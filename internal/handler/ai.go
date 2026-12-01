@@ -24,11 +24,10 @@ import (
 
 type AIHandler struct {
 	service *service.AIService
-	logs    *service.LogService
 }
 
-func NewAIHandler(ai *service.AIService, logs *service.LogService) *AIHandler {
-	return &AIHandler{service: ai, logs: logs}
+func NewAIHandler(ai *service.AIService) *AIHandler {
+	return &AIHandler{service: ai}
 }
 func (h *AIHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.POST("/images/generations", h.images)
@@ -77,12 +76,10 @@ func (h *AIHandler) chat(c *gin.Context) {
 	if options, ok := body["stream_options"].(map[string]any); ok {
 		includeUsage, _ = options["include_usage"].(bool)
 	}
-	requestData, _ := json.Marshal(messages)
-	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "文本生成", string(requestData), time.Now())
 	if h.service.IsImageModel(model) || imageModalityRequested(body["modalities"]) {
 		id, created := service.NewID("chatcmpl-"), time.Now().Unix()
 		request := imageRequestFromMessages(messages, model, body, requestBaseURL(c))
-		results, err := h.service.Images(c.Request.Context(), request, callLog)
+		results, err := h.service.Images(c.Request.Context(), request)
 		if err != nil {
 			writeImageError(c, err)
 			return
@@ -117,7 +114,6 @@ func (h *AIHandler) chat(c *gin.Context) {
 			}
 			c.Writer.WriteString("data: [DONE]\n\n")
 			c.Writer.Flush()
-			callLog.Save("命中缓存", "success", nil)
 			return
 		}
 		id, created := service.NewID("chatcmpl-"), time.Now().Unix()
@@ -131,7 +127,7 @@ func (h *AIHandler) chat(c *gin.Context) {
 		output := strings.Builder{}
 		success := true
 		if functionTools {
-			text, err := h.service.Text(c.Request.Context(), model, messages, effort, search, nil, callLog)
+			text, err := h.service.Text(c.Request.Context(), model, messages, effort, search, nil)
 			output.WriteString(text)
 			calls := protocol.ParseToolCalls(text)
 			if err != nil {
@@ -154,7 +150,7 @@ func (h *AIHandler) chat(c *gin.Context) {
 				output.WriteString(delta)
 				emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]string{"content": delta}, "finish_reason": nil}}})
 				return nil
-			}, callLog)
+			})
 			if err != nil {
 				success = false
 				emit(gin.H{"error": gin.H{"message": err.Error(), "type": "upstream_error"}})
@@ -175,11 +171,10 @@ func (h *AIHandler) chat(c *gin.Context) {
 	var cached gin.H
 	if !search && h.service.CachedProtocol(cacheKey, false, &cached) {
 		c.JSON(http.StatusOK, cached)
-		callLog.Save("命中缓存", "success", nil)
 		return
 	}
 	id, created := service.NewID("chatcmpl-"), time.Now().Unix()
-	text, err := h.service.Text(c.Request.Context(), model, messages, effort, search, nil, callLog)
+	text, err := h.service.Text(c.Request.Context(), model, messages, effort, search, nil)
 	if err != nil {
 		writeError(c, http.StatusBadGateway, err)
 		return
@@ -243,13 +238,11 @@ func (h *AIHandler) responses(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, errors.New("input text is required for web_search"))
 		return
 	}
-	requestData, _ := json.Marshal(messages)
-	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "Responses", string(requestData), time.Now())
 	if imageGenerationRequested(body["tools"]) {
 		id, created := service.NewID("resp_"), time.Now().Unix()
 		request := imageRequestFromMessages(messages, model, body, requestBaseURL(c))
 		request.ResponseFormat = "b64_json"
-		results, err := h.service.Images(c.Request.Context(), request, callLog)
+		results, err := h.service.Images(c.Request.Context(), request)
 		if err != nil {
 			writeImageError(c, err)
 			return
@@ -284,7 +277,6 @@ func (h *AIHandler) responses(c *gin.Context) {
 				}
 				c.Writer.WriteString("data: [DONE]\n\n")
 				c.Writer.Flush()
-				callLog.Save("命中缓存", "success", nil)
 				return
 			}
 		}
@@ -314,14 +306,14 @@ func (h *AIHandler) responses(c *gin.Context) {
 		var err error
 		if functionTools {
 			var value string
-			value, err = h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), search, nil, callLog)
+			value, err = h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), search, nil)
 			text.WriteString(value)
 		} else {
 			_, err = h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), search, func(delta string) error {
 				text.WriteString(delta)
 				emit(gin.H{"type": "response.output_text.delta", "item_id": itemID, "output_index": outputIndex, "content_index": 0, "delta": delta})
 				return nil
-			}, callLog)
+			})
 		}
 		if err != nil {
 			emit(gin.H{"type": "error", "error": gin.H{"message": err.Error()}})
@@ -367,12 +359,11 @@ func (h *AIHandler) responses(c *gin.Context) {
 		var cached gin.H
 		if h.service.CachedProtocol(cacheKey, false, &cached) {
 			c.JSON(http.StatusOK, cached)
-			callLog.Save("命中缓存", "success", nil)
 			return
 		}
 	}
 	id, created := service.NewID("resp_"), time.Now().Unix()
-	text, err := h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), search, nil, callLog)
+	text, err := h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), search, nil)
 	if err != nil {
 		writeError(c, http.StatusBadGateway, err)
 		return
@@ -406,13 +397,11 @@ func (h *AIHandler) messages(c *gin.Context) {
 	messages = protocol.WithToolPrompt(messages, body["tools"], body["tool_choice"])
 	stream, _ := body["stream"].(bool)
 	id := service.NewID("msg_")
-	requestData, _ := json.Marshal(messages)
-	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "Messages", string(requestData), time.Now())
 	if stream {
 		startSSE(c)
 		writeAnthropic(c, "message_start", gin.H{"type": "message_start", "message": gin.H{"id": id, "type": "message", "role": "assistant", "content": []any{}, "model": model, "stop_reason": nil, "usage": gin.H{"input_tokens": service.CountMessageTokens(messages, model), "output_tokens": 0}}})
 		if hasFunctionTools(body["tools"]) {
-			text, err := h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), false, nil, callLog)
+			text, err := h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), false, nil)
 			if err != nil {
 				writeAnthropic(c, "error", gin.H{"type": "error", "error": gin.H{"type": "upstream_error", "message": err.Error()}})
 				return
@@ -447,7 +436,7 @@ func (h *AIHandler) messages(c *gin.Context) {
 			output.WriteString(delta)
 			writeAnthropic(c, "content_block_delta", gin.H{"type": "content_block_delta", "index": 0, "delta": gin.H{"type": "text_delta", "text": delta}})
 			return nil
-		}, callLog)
+		})
 		if err != nil {
 			writeAnthropic(c, "error", gin.H{"type": "error", "error": gin.H{"type": "upstream_error", "message": err.Error()}})
 		} else {
@@ -457,7 +446,7 @@ func (h *AIHandler) messages(c *gin.Context) {
 		}
 		return
 	}
-	text, err := h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), false, nil, callLog)
+	text, err := h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), false, nil)
 	if err != nil {
 		writeError(c, http.StatusBadGateway, err)
 		return
@@ -477,12 +466,7 @@ func (h *AIHandler) images(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, err)
 		return
 	}
-	summary := "文生图"
-	if strings.HasSuffix(c.Request.URL.Path, "/edits") {
-		summary = "图生图"
-	}
-	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, request.Model, summary, request.Prompt, time.Now())
-	results, err := h.service.Images(c.Request.Context(), request, callLog)
+	results, err := h.service.Images(c.Request.Context(), request)
 	if err != nil {
 		writeImageError(c, err)
 		return

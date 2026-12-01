@@ -16,11 +16,6 @@ import (
 
 var imageSizePattern = regexp.MustCompile(`(\d{2,5})\D+(\d{2,5})`)
 
-func imageTaskUsage(request ImageRequest, results []ImageResult) (int, int, int) {
-	usage := ImageUsage(request, results)
-	return usage["input_tokens"].(int), usage["output_tokens"].(int), usage["total_tokens"].(int)
-}
-
 func ImageUsage(request ImageRequest, results []ImageResult) map[string]any {
 	inputText := CountTextTokens(request.Prompt, request.Model)
 	inputImages := 0

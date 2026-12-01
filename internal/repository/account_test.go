@@ -18,20 +18,15 @@ func TestImageAccountAvailable(t *testing.T) {
 	if _, _, err := repo.SaveAccounts(ctx, []Account{account}); err != nil {
 		t.Fatal(err)
 	}
-
 	for _, test := range []struct {
 		name      string
-		routes    []string
-		plans     []string
 		attempted map[string]bool
 		want      bool
 	}{
-		{"available", []string{"web"}, nil, nil, true},
-		{"attempted", []string{"web"}, nil, map[string]bool{email: true}, false},
-		{"codex route needs codex account", []string{"codex"}, nil, nil, false},
-		{"plan mismatch", []string{"web"}, []string{"plus"}, nil, false},
+		{"available", nil, true},
+		{"attempted", map[string]bool{email: true}, false},
 	} {
-		available, err := repo.ImageAccountAvailable(ctx, test.routes, test.plans, test.attempted)
+		available, err := repo.ImageAccountAvailable(ctx, test.attempted)
 		if err != nil {
 			t.Fatalf("%s: %v", test.name, err)
 		}
@@ -39,11 +34,10 @@ func TestImageAccountAvailable(t *testing.T) {
 			t.Errorf("%s: available = %v, want %v", test.name, available, test.want)
 		}
 	}
-
 	if _, err := repo.UpdateAccount(ctx, email, map[string]any{"quota": 0}); err != nil {
 		t.Fatal(err)
 	}
-	if available, err := repo.ImageAccountAvailable(ctx, []string{"web"}, nil, nil); err != nil || available {
+	if available, err := repo.ImageAccountAvailable(ctx, nil); err != nil || available {
 		t.Fatalf("quota exhausted: available = %v, err = %v", available, err)
 	}
 }

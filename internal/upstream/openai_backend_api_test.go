@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/basketikun/chatgpt2api/internal/config"
-	"github.com/basketikun/chatgpt2api/internal/service"
 	"github.com/basketikun/chatgpt2api/internal/upstream"
 )
 
@@ -123,5 +122,5 @@ func openAIBackendClient(t *testing.T) *upstream.OpenAIBackendAPI {
 		t.Skip("set TEST_CHATGPT_ACCESS_TOKEN to run upstream integration tests")
 	}
 	cfg := &config.Config{Image: config.ImageSettings{PollTimeoutSeconds: 120, PollIntervalSeconds: 10, PollInitialWaitSeconds: 10}}
-	return upstream.NewOpenAIBackendAPI(token, "", service.NewProxyService(cfg), cfg)
+	return upstream.NewOpenAIBackendAPI(token, cfg)
 }

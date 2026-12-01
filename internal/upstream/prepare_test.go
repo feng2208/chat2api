@@ -8,22 +8,8 @@ import (
 	"slices"
 	"testing"
 
-	tls_client "github.com/bogdanfinn/tls-client"
-	"github.com/bogdanfinn/tls-client/profiles"
-
 	"github.com/basketikun/chatgpt2api/internal/config"
 )
-
-// prepareProvider 复用真实 TLS 客户端，但不走代理，便于把请求打到本地 httptest。
-type prepareProvider struct{}
-
-func (prepareProvider) TLSClient(string, bool, ...int) (tls_client.HttpClient, error) {
-	return tls_client.NewHttpClient(tls_client.NewNoopLogger(), tls_client.WithTimeoutSeconds(300), tls_client.WithClientProfile(profiles.Chrome_146), tls_client.WithRandomTLSExtensionOrder())
-}
-
-func (prepareProvider) UpstreamClearance(context.Context, string) (string, map[string]string) {
-	return "", nil
-}
 
 // 上游 prepare 接口最多接受 2 个 upload ID，3 个及以上会返回 422
 // Invalid conversation body（#426）；正式会话消息仍然携带全部附件。
@@ -73,7 +59,7 @@ func TestPrepareConversationOmitsUploadIDsForLargeBatches(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewOpenAIBackendAPI("token", "", prepareProvider{}, &config.Config{})
+	client := NewOpenAIBackendAPI("token", &config.Config{})
 	client.baseURL = server.URL
 	conduit, err := client.prepareConversation(context.Background(), "gpt-5-6", []string{"picture_v2"}, []string{"image/png"}, []string{"file_1", "file_2", "file_3"}, "trace")
 	if err != nil {

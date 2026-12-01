@@ -84,9 +84,6 @@ func (h *AccountHandler) update(c *gin.Context) {
 	if body.Quota != nil {
 		values["quota"] = *body.Quota
 	}
-	if body.Proxy != nil {
-		values["proxy"] = *body.Proxy
-	}
 	if len(values) == 0 {
 		writeError(c, http.StatusBadRequest, errors.New("还没有检测到改动，请修改后再保存"))
 		return
@@ -127,11 +124,50 @@ func (h *AccountHandler) refreshQuota(c *gin.Context) {
 }
 
 func accountFromRequest(r AccountRequest) repository.Account {
-	return repository.Account{AccessToken: r.AccessToken, RefreshToken: r.RefreshToken, IDToken: r.IDToken, Email: r.Email, UserID: r.UserID, AccountID: r.AccountID, Type: r.Type, IsCodex: r.IsCodex, Status: r.Status, Quota: r.Quota, Proxy: r.Proxy, Remaining: r.Remaining, ResetAfter: r.ResetAfter, Success: r.Success, Fail: r.Fail, LastUsedAt: r.LastUsedAt, LastRefreshAt: r.LastRefreshAt, LastError: r.LastError, CreatedAt: r.CreatedAt}
+	return repository.Account{
+		AccessToken:   r.AccessToken,
+		RefreshToken:  r.RefreshToken,
+		IDToken:       r.IDToken,
+		Email:         r.Email,
+		UserID:        r.UserID,
+		AccountID:     r.AccountID,
+		Type:          r.Type,
+		Status:        r.Status,
+		Quota:         r.Quota,
+		Remaining:     r.Remaining,
+		ResetAfter:    r.ResetAfter,
+		Success:       r.Success,
+		Fail:          r.Fail,
+		LastUsedAt:    r.LastUsedAt,
+		LastRefreshAt: r.LastRefreshAt,
+		LastError:     r.LastError,
+		CreatedAt:     r.CreatedAt,
+	}
 }
 
 func toAccountResponse(item repository.Account) AccountResponse {
-	return AccountResponse{AccountRequest: AccountRequest{AccessToken: item.AccessToken, RefreshToken: item.RefreshToken, IDToken: item.IDToken, Email: item.Email, UserID: item.UserID, AccountID: item.AccountID, Type: item.Type, IsCodex: item.IsCodex, Status: item.Status, Quota: item.Quota, Proxy: item.Proxy, Remaining: item.Remaining, ResetAfter: item.ResetAfter, Success: item.Success, Fail: item.Fail, LastUsedAt: item.LastUsedAt, LastRefreshAt: item.LastRefreshAt, LastError: item.LastError, CreatedAt: item.CreatedAt}, ImageInflight: item.ImageInflight}
+	return AccountResponse{
+		AccountRequest: AccountRequest{
+			AccessToken:   item.AccessToken,
+			RefreshToken:  item.RefreshToken,
+			IDToken:       item.IDToken,
+			Email:         item.Email,
+			UserID:        item.UserID,
+			AccountID:     item.AccountID,
+			Type:          item.Type,
+			Status:        item.Status,
+			Quota:         item.Quota,
+			Remaining:     item.Remaining,
+			ResetAfter:    item.ResetAfter,
+			Success:       item.Success,
+			Fail:          item.Fail,
+			LastUsedAt:    item.LastUsedAt,
+			LastRefreshAt: item.LastRefreshAt,
+			LastError:     item.LastError,
+			CreatedAt:     item.CreatedAt,
+		},
+		ImageInflight: item.ImageInflight,
+	}
 }
 
 func intQuery(value string, fallback int) int {
@@ -154,10 +190,8 @@ type AccountRequest struct {
 	UserID        *string `json:"user_id"`
 	AccountID     string  `json:"account_id"`
 	Type          string  `json:"type"`
-	IsCodex       bool    `json:"is_codex"`
 	Status        string  `json:"status"`
 	Quota         int     `json:"quota"`
-	Proxy         string  `json:"proxy"`
 	Remaining     int     `json:"remaining"`
 	ResetAfter    *string `json:"reset_after"`
 	Success       int     `json:"success"`
@@ -189,5 +223,4 @@ type UpdateAccountRequest struct {
 	Type        *string `json:"type"`
 	Status      *string `json:"status"`
 	Quota       *int    `json:"quota"`
-	Proxy       *string `json:"proxy"`
 }

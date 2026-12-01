@@ -15,7 +15,6 @@ import (
 
 type CatalogService struct {
 	accounts  *AccountService
-	proxy     *ProxyService
 	config    *config.Config
 	mu        sync.Mutex
 	expiresAt time.Time
@@ -23,8 +22,8 @@ type CatalogService struct {
 	models    map[string]map[string]bool
 }
 
-func NewCatalogService(accounts *AccountService, proxy *ProxyService, config *config.Config) *CatalogService {
-	return &CatalogService{accounts: accounts, proxy: proxy, config: config, models: map[string]map[string]bool{}}
+func NewCatalogService(accounts *AccountService, config *config.Config) *CatalogService {
+	return &CatalogService{accounts: accounts, config: config, models: map[string]map[string]bool{}}
 }
 
 func (s *CatalogService) List(ctx context.Context, refresh bool) ([]string, error) {
@@ -110,7 +109,7 @@ func (s *CatalogService) fetch(ctx context.Context, accounts []repository.Accoun
 		if err != nil {
 			continue
 		}
-		items, err := chatgpt.NewOpenAIBackendAPI(token, current.Proxy, s.proxy, s.config).WithAccountID(current.AccountID).ListModels(ctx)
+		items, err := chatgpt.NewOpenAIBackendAPI(token, s.config).WithAccountID(current.AccountID).ListModels(ctx)
 		if err != nil {
 			continue
 		}

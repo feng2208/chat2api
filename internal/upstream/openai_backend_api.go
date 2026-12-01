@@ -15,6 +15,7 @@ import (
 	"github.com/basketikun/chatgpt2api/internal/config"
 	http "github.com/bogdanfinn/fhttp"
 	tls_client "github.com/bogdanfinn/tls-client"
+	"github.com/bogdanfinn/tls-client/profiles"
 	"github.com/google/uuid"
 )
 
@@ -42,29 +43,63 @@ type OpenAIBackendOptions struct {
 }
 
 type OpenAIBackendAPI struct {
-	baseURL      string
-	accessToken  string
-	accountID    string
-	sentinel     string
-	proof        string
-	turnstile    string
-	accountProxy string
-	proxy        ClientProvider
-	options      OpenAIBackendOptions
-	deviceID     string
-	sessionID    string
-	build        string
-	version      string
+	baseURL     string
+	accessToken string
+	accountID   string
+	sentinel    string
+	proof       string
+	turnstile   string
+	clients     ClientProvider
+	options     OpenAIBackendOptions
+	deviceID    string
+	sessionID   string
+	build       string
+	version     string
 }
 
 type ClientProvider interface {
-	TLSClient(accountProxy string, resource bool, timeoutSeconds ...int) (tls_client.HttpClient, error)
-	UpstreamClearance(ctx context.Context, targetURL string) (string, map[string]string)
+	TLSClient(timeoutSeconds ...int) (tls_client.HttpClient, error)
 }
 
-func NewOpenAIBackendAPI(token string, accountProxy string, proxy ClientProvider, cfg *config.Config) *OpenAIBackendAPI {
+type directTLSProvider struct {
+	mu      sync.Mutex
+	clients map[int]tls_client.HttpClient
+}
+
+var defaultTLSProvider = &directTLSProvider{clients: map[int]tls_client.HttpClient{}}
+
+func (p *directTLSProvider) TLSClient(timeoutSeconds ...int) (tls_client.HttpClient, error) {
+	timeout := 300
+	if len(timeoutSeconds) > 0 && timeoutSeconds[0] > 0 {
+		timeout = timeoutSeconds[0]
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if client := p.clients[timeout]; client != nil {
+		return client, nil
+	}
+	client, err := tls_client.NewHttpClient(
+		tls_client.NewNoopLogger(),
+		tls_client.WithTimeoutSeconds(timeout),
+		tls_client.WithClientProfile(profiles.Chrome_146),
+		tls_client.WithRandomTLSExtensionOrder(),
+	)
+	if err == nil {
+		p.clients[timeout] = client
+	}
+	return client, err
+}
+
+func NewOpenAIBackendAPI(token string, cfg *config.Config) *OpenAIBackendAPI {
 	options := OpenAIBackendOptions{DefaultUpstreamModelName: cfg.DefaultModel, DefaultThinkingEffort: cfg.ThinkingEffort, ImagePollTimeoutSeconds: float64(cfg.Image.PollTimeoutSeconds), ImagePollIntervalSeconds: cfg.Image.PollIntervalSeconds, ImagePollInitialWait: cfg.Image.PollInitialWaitSeconds}
-	return &OpenAIBackendAPI{baseURL: chatGPTBaseURL, accessToken: token, accountProxy: accountProxy, proxy: proxy, options: options, deviceID: uuid.NewString(), sessionID: uuid.NewString(), build: defaultBuildNumber, version: defaultDataBuild}
+	return &OpenAIBackendAPI{baseURL: chatGPTBaseURL, accessToken: token, clients: defaultTLSProvider, options: options, deviceID: uuid.NewString(), sessionID: uuid.NewString(), build: defaultBuildNumber, version: defaultDataBuild}
+}
+
+func (u *OpenAIBackendAPI) WithClientProvider(provider ClientProvider) *OpenAIBackendAPI {
+	if provider != nil {
+		u.clients = provider
+	}
+	return u
 }
 
 // WithAccountID 设置 ChatGPT-Account-ID；网页端在账号有 account id 时会带上该头。
@@ -352,7 +387,7 @@ func (u *OpenAIBackendAPI) Upload(ctx context.Context, data []byte, width int, h
 	req.Header.Set("Origin", u.baseURL)
 	req.Header.Set("Referer", u.baseURL+"/")
 	req.Header.Set("User-Agent", upstreamUserAgent)
-	client, err := u.proxy.TLSClient(u.accountProxy, true)
+	client, err := u.clients.TLSClient()
 	if err != nil {
 		return nil, err
 	}
@@ -400,7 +435,7 @@ func (u *OpenAIBackendAPI) Download(ctx context.Context, conversationID string, 
 		req.Header.Set("Authorization", "Bearer "+u.accessToken)
 	}
 	req.Header.Set("Referer", u.baseURL+"/library")
-	client, err := u.proxy.TLSClient(u.accountProxy, true)
+	client, err := u.clients.TLSClient()
 	if err != nil {
 		return nil, err
 	}
@@ -573,15 +608,7 @@ func (u *OpenAIBackendAPI) requestBody(ctx context.Context, method string, path 
 	for key, value := range extra {
 		req.Header.Set(key, value)
 	}
-	if userAgent, cookies := u.proxy.UpstreamClearance(ctx, u.baseURL); len(cookies) > 0 {
-		if userAgent != "" {
-			req.Header.Set("User-Agent", userAgent)
-		}
-		for name, value := range cookies {
-			req.AddCookie(&http.Cookie{Name: name, Value: value})
-		}
-	}
-	client, err := u.proxy.TLSClient(u.accountProxy, false)
+	client, err := u.clients.TLSClient()
 	if err != nil {
 		return nil, err
 	}

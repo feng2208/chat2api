@@ -5,7 +5,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/basketikun/chatgpt2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -17,11 +16,10 @@ import (
 //	POST /v1/audio/transcriptions  语音转文本
 type AudioHandler struct {
 	service *service.AudioService
-	logs    *service.LogService
 }
 
-func NewAudioHandler(audio *service.AudioService, logs *service.LogService) *AudioHandler {
-	return &AudioHandler{service: audio, logs: logs}
+func NewAudioHandler(audio *service.AudioService) *AudioHandler {
+	return &AudioHandler{service: audio}
 }
 
 func (h *AudioHandler) RegisterRoutes(router *gin.RouterGroup) {
@@ -47,14 +45,11 @@ func (h *AudioHandler) speech(c *gin.Context) {
 	if body.Model == "" {
 		body.Model = "gpt-tts"
 	}
-	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, body.Model, "语音合成", body.Input, time.Now())
-	data, contentType, err := h.service.Speech(c.Request.Context(), service.SpeechRequest{Input: body.Input, Voice: body.Voice, Model: body.Model, Format: body.ResponseFormat}, callLog)
+	data, contentType, err := h.service.Speech(c.Request.Context(), service.SpeechRequest{Input: body.Input, Voice: body.Voice, Model: body.Model, Format: body.ResponseFormat})
 	if err != nil {
-		callLog.Save("语音合成失败", "failed", map[string]any{"error": err.Error()})
 		writeError(c, http.StatusBadGateway, err)
 		return
 	}
-	callLog.Save("语音合成完成", "success", map[string]any{"bytes": len(data), "content_type": contentType})
 	c.Data(http.StatusOK, contentType, data)
 }
 
@@ -78,14 +73,11 @@ func (h *AudioHandler) transcriptions(c *gin.Context) {
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, c.DefaultPostForm("model", "gpt-transcribe"), "语音转写", header.Filename, time.Now())
-	text, err := h.service.Transcribe(c.Request.Context(), data, header.Filename, contentType, callLog)
+	text, err := h.service.Transcribe(c.Request.Context(), data, header.Filename, contentType)
 	if err != nil {
-		callLog.Save("语音转写失败", "failed", map[string]any{"error": err.Error()})
 		writeError(c, http.StatusBadGateway, err)
 		return
 	}
-	callLog.Save("语音转写完成", "success", map[string]any{"chars": len([]rune(text))})
 	if c.PostForm("response_format") == "text" {
 		c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(text))
 		return

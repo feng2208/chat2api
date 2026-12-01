@@ -17,11 +17,11 @@ func TestImageTokenFailsFastWithoutAccounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer repo.Close()
-	accounts := NewAccountService(repo, NewProxyService(&config.Config{}))
+	accounts := NewAccountService(repo, &config.Config{})
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	started := time.Now()
-	if _, err := accounts.ImageToken(ctx, []string{"web"}, nil); err == nil {
+	if _, err := accounts.ImageToken(ctx); err == nil {
 		t.Fatal("expected error without accounts")
 	}
 	if elapsed := time.Since(started); elapsed > time.Second {

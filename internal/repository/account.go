@@ -3,7 +3,6 @@ package repository
 import (
 	"context"
 	"errors"
-	"slices"
 	"time"
 
 	"gorm.io/gorm"
@@ -18,10 +17,8 @@ type Account struct {
 	UserID        *string `gorm:"size:255"`
 	AccountID     string  `gorm:"size:255;not null"`
 	Type          string  `gorm:"size:32;not null;default:free"`
-	IsCodex       bool    `gorm:"not null;default:false"`
 	Status        string  `gorm:"size:32;not null;default:正常"`
 	Quota         int     `gorm:"not null;default:0"`
-	Proxy         string  `gorm:"type:text;not null"`
 	Remaining     int     `gorm:"not null;default:0"`
 	ResetAfter    *string `gorm:"size:64"`
 	Success       int     `gorm:"not null;default:0"`
@@ -181,8 +178,6 @@ func (r *Repository) ReplaceAccountToken(ctx context.Context, email string, item
 		"user_id":         item.UserID,
 		"account_id":      item.AccountID,
 		"type":            item.Type,
-		"is_codex":        item.IsCodex,
-		"proxy":           item.Proxy,
 		"last_refresh_at": item.LastRefreshAt,
 		"last_error":      item.LastError,
 	}
@@ -207,17 +202,9 @@ func (r *Repository) TouchAccount(ctx context.Context, email string, now string)
 	return nil
 }
 
-func (r *Repository) AcquireImageAccount(ctx context.Context, routes []string, plans []string, concurrency int, attempted map[string]bool) (Account, bool, error) {
+func (r *Repository) AcquireImageAccount(ctx context.Context, concurrency int, attempted map[string]bool) (Account, bool, error) {
 	var candidates []Account
-	db := r.db.WithContext(ctx).Where("status = ? AND quota > 0", "正常")
-	webRoute := slices.Contains(routes, "web")
-	if !webRoute {
-		db = db.Where("is_codex = ?", true)
-	}
-	if len(plans) > 0 {
-		db = db.Where("type IN ?", plans)
-	}
-	if err := db.Select("id", "email").Order("last_used_at ASC, id ASC").Limit(100).Find(&candidates).Error; err != nil {
+	if err := r.db.WithContext(ctx).Where("status = ? AND quota > 0", "正常").Select("id", "email").Order("last_used_at ASC, id ASC").Limit(100).Find(&candidates).Error; err != nil {
 		return Account{}, false, err
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -229,12 +216,6 @@ func (r *Repository) AcquireImageAccount(ctx context.Context, routes []string, p
 			"id = ? AND status = ? AND quota > 0 AND image_inflight < ?",
 			candidate.ID, "正常", concurrency,
 		)
-		if !webRoute {
-			claim = claim.Where("is_codex = ?", true)
-		}
-		if len(plans) > 0 {
-			claim = claim.Where("type IN ?", plans)
-		}
 		result := claim.Updates(map[string]any{"image_inflight": gorm.Expr("image_inflight + ?", 1), "last_used_at": now})
 		if result.Error != nil {
 			return Account{}, false, result.Error
@@ -254,14 +235,8 @@ func (r *Repository) AcquireImageAccount(ctx context.Context, routes []string, p
 // ImageAccountAvailable 判断是否还有本次请求未尝试过、当前可用的图片账号。
 // 被并发占满但仍能轮到的账号算可用（调用方应继续等待）；已尝试过的账号不算，
 // 避免账号都试过一遍后还在空转。
-func (r *Repository) ImageAccountAvailable(ctx context.Context, routes []string, plans []string, attempted map[string]bool) (bool, error) {
+func (r *Repository) ImageAccountAvailable(ctx context.Context, attempted map[string]bool) (bool, error) {
 	db := r.db.WithContext(ctx).Model(&Account{}).Where("status = ? AND quota > 0", "正常")
-	if !slices.Contains(routes, "web") {
-		db = db.Where("is_codex = ?", true)
-	}
-	if len(plans) > 0 {
-		db = db.Where("type IN ?", plans)
-	}
 	if len(attempted) > 0 {
 		emails := make([]string, 0, len(attempted))
 		for email := range attempted {

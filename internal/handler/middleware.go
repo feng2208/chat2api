@@ -14,7 +14,7 @@ func Identity(auth *service.AuthService) gin.HandlerFunc {
 		if authorization == "" && c.GetHeader("x-api-key") != "" {
 			authorization = "Bearer " + c.GetHeader("x-api-key")
 		}
-		identity, err := auth.Authenticate(c.Request.Context(), authorization, true)
+		identity, err := auth.Authenticate(c.Request.Context(), authorization)
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"detail": gin.H{"error": service.ErrUnauthorized.Error()}})
 			return
@@ -22,15 +22,6 @@ func Identity(auth *service.AuthService) gin.HandlerFunc {
 		c.Set("identity", identity)
 		c.Next()
 	}
-}
-
-func Admin(c *gin.Context) {
-	identity, exists := c.Get("identity")
-	if !exists || identity.(service.Identity).Role != "admin" {
-		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"detail": gin.H{"error": "需要管理员权限才能执行这个操作"}})
-		return
-	}
-	c.Next()
 }
 
 func LimitBody(cfg *config.Config) gin.HandlerFunc {
@@ -49,11 +40,6 @@ func CORS(c *gin.Context) {
 		return
 	}
 	c.Next()
-}
-
-func identity(c *gin.Context) service.Identity {
-	value, _ := c.Get("identity")
-	return value.(service.Identity)
 }
 
 func writeResult(c *gin.Context, value any, err error) {
