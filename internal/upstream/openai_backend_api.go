@@ -186,33 +186,63 @@ func (u *OpenAIBackendAPI) startConversation(ctx context.Context, messages []map
 	return conversationID, err
 }
 
-// startConversationWithMessage also returns the assistant message id, letting
-// callers address that message without fetching the conversation again.
-func (u *OpenAIBackendAPI) startConversationWithMessage(ctx context.Context, messages []map[string]any, model string, effort string, hints []string, search bool, requireText bool, delta func(string) error, created func(string) error) (string, string, error) {
+type ConversationRequest struct {
+	Messages        []map[string]any
+	Model           string
+	Effort          string
+	Hints           []string
+	Search          bool
+	RequireText     bool
+	ConversationID  string
+	ParentMessageID string
+	Delta           func(string) error
+	Created         func(string) error
+}
+
+type ConversationResult struct {
+	ConversationID string
+	MessageID      string
+}
+
+func (u *OpenAIBackendAPI) RunConversation(ctx context.Context, req ConversationRequest) (ConversationResult, error) {
 	if err := u.bootstrap(ctx); err != nil {
-		return "", "", err
+		return ConversationResult{}, err
 	}
 	if err := u.chatRequirements(ctx); err != nil {
-		return "", "", err
+		return ConversationResult{}, err
 	}
-	converted := make([]map[string]any, 0, len(messages))
-	for _, message := range messages {
+	parentMessageID := strings.TrimSpace(req.ParentMessageID)
+	conversationID := strings.TrimSpace(req.ConversationID)
+	if conversationID != "" && parentMessageID == "" {
+		detail, err := u.Conversation(ctx, conversationID)
+		if err != nil {
+			return ConversationResult{}, err
+		}
+		parentMessageID = latestMessageID(detail)
+		if parentMessageID == "" {
+			return ConversationResult{}, fmt.Errorf("failed to resolve parent_message_id for conversation %s", conversationID)
+		}
+	}
+	converted := make([]map[string]any, 0, len(req.Messages))
+	for _, message := range req.Messages {
 		item, err := u.convertMessage(ctx, message)
 		if err != nil {
-			return "", "", err
+			return ConversationResult{}, err
 		}
 		converted = append(converted, item)
 	}
 	traceID := uuid.NewString()
-	if search && !containsString(hints, "search") {
+	hints := append([]string(nil), req.Hints...)
+	if req.Search && !containsString(hints, "search") {
 		hints = append(hints, "search")
 	}
-	payload := u.conversationPayload(converted, model, effort, hints, search)
+	payload := u.conversationPayload(converted, req.Model, req.Effort, hints, req.Search)
+	applyConversationTarget(payload, conversationID, parentMessageID)
 	applySystemHints(converted, hints)
 	mimeTypes, uploadIDs := conversationAttachments(converted)
-	conduit, err := u.prepareConversation(ctx, model, hints, mimeTypes, uploadIDs, traceID)
+	conduit, err := u.prepareConversationWithTarget(ctx, req.Model, hints, mimeTypes, uploadIDs, traceID, conversationID, parentMessageID)
 	if err != nil {
-		return "", "", err
+		return ConversationResult{}, err
 	}
 	headers := map[string]string{"Accept": "text/event-stream", "X-OAI-Turn-Trace-Id": traceID, "X-OAI-MCP-Form-Version": "2"}
 	if conduit != "" {
@@ -220,17 +250,72 @@ func (u *OpenAIBackendAPI) startConversationWithMessage(ctx context.Context, mes
 	}
 	response, err := u.request(ctx, http.MethodPost, "/backend-api/f/conversation", payload, headers)
 	if err != nil {
-		return "", "", err
+		return ConversationResult{}, err
 	}
 	defer response.Body.Close()
-	return readConversationSSEWithMessage(response.Body, delta, requireText, created)
+	resolvedConversationID, messageID, err := readConversationSSEWithMessage(response.Body, req.Delta, req.RequireText, req.Created)
+	if resolvedConversationID == "" {
+		resolvedConversationID = conversationID
+	}
+	if err != nil {
+		return ConversationResult{ConversationID: resolvedConversationID, MessageID: messageID}, err
+	}
+	if messageID == "" && resolvedConversationID != "" {
+		if detail, detailErr := u.Conversation(ctx, resolvedConversationID); detailErr == nil {
+			messageID = latestMessageID(detail)
+		}
+	}
+	return ConversationResult{ConversationID: resolvedConversationID, MessageID: messageID}, nil
+}
+
+// startConversationWithMessage also returns the assistant message id, letting
+// callers address that message without fetching the conversation again.
+func (u *OpenAIBackendAPI) startConversationWithMessage(ctx context.Context, messages []map[string]any, model string, effort string, hints []string, search bool, requireText bool, delta func(string) error, created func(string) error) (string, string, error) {
+	result, err := u.RunConversation(ctx, ConversationRequest{
+		Messages:    messages,
+		Model:       model,
+		Effort:      effort,
+		Hints:       hints,
+		Search:      search,
+		RequireText: requireText,
+		Delta:       delta,
+		Created:     created,
+	})
+	return result.ConversationID, result.MessageID, err
+}
+
+func applyConversationTarget(payload map[string]any, conversationID string, parentMessageID string) {
+	if conversationID != "" {
+		payload["conversation_id"] = conversationID
+	}
+	if parentMessageID != "" {
+		payload["parent_message_id"] = parentMessageID
+	}
+}
+
+func latestMessageID(detail map[string]any) string {
+	messages := conversationMessages(detail)
+	for index := len(messages) - 1; index >= 0; index-- {
+		if id, ok := messages[index]["id"].(string); ok && id != "" {
+			return id
+		}
+	}
+	if current, ok := detail["current_node"].(string); ok && current != "" {
+		return current
+	}
+	return ""
 }
 
 // prepareConversation 在发起对话前换取 conduit token。
 // 真实网页端的 prepare 是精简载荷：不带 messages / partial_query，只带本轮
 // 模型、父消息、system_hints、附件元数据与准备状态；生图模型返回空值时不带该头。
 func (u *OpenAIBackendAPI) prepareConversation(ctx context.Context, model string, hints []string, mimeTypes []string, uploadIDs []string, traceID string) (string, error) {
+	return u.prepareConversationWithTarget(ctx, model, hints, mimeTypes, uploadIDs, traceID, "", "")
+}
+
+func (u *OpenAIBackendAPI) prepareConversationWithTarget(ctx context.Context, model string, hints []string, mimeTypes []string, uploadIDs []string, traceID string, conversationID string, parentMessageID string) (string, error) {
 	body := preparePayload(model, hints, mimeTypes, uploadIDs)
+	applyConversationTarget(body, conversationID, parentMessageID)
 	response, err := u.requestRetry(ctx, http.MethodPost, "/backend-api/f/conversation/prepare", body, map[string]string{"X-OAI-Turn-Trace-Id": traceID, "X-OAI-MCP-Form-Version": "2"})
 	if err != nil {
 		return "", err

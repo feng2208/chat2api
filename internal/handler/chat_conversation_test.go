@@ -1,0 +1,175 @@
+package handler
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/basketikun/chatgpt2api/internal/config"
+	"github.com/basketikun/chatgpt2api/internal/repository"
+	"github.com/basketikun/chatgpt2api/internal/service"
+	chatgpt "github.com/basketikun/chatgpt2api/internal/upstream"
+	"github.com/gin-gonic/gin"
+)
+
+func makeHandlerTestJWT(email string) string {
+	payload, _ := json.Marshal(map[string]any{
+		"https://api.openai.com/auth":    map[string]any{"chatgpt_plan_type": "free"},
+		"https://api.openai.com/profile": map[string]any{"email": email},
+	})
+	return "header." + base64.RawURLEncoding.EncodeToString(payload) + ".sig"
+}
+
+func setupChatHandlerTest(t *testing.T, runner service.ConversationRunner) (*gin.Engine, *repository.Repository) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	repo, err := repository.Open("sqlite:///" + filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { repo.Close() })
+
+	email := "user@example.com"
+	if _, _, err := repo.SaveAccounts(context.Background(), []repository.Account{{
+		AccessToken:  makeHandlerTestJWT(email),
+		RefreshToken: "refresh-token",
+		Email:        &email,
+		AccountID:    "acc-1",
+		Type:         "free",
+		Status:       "正常",
+		CreatedAt:    "2026-11-30T00:00:00Z",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		DefaultModel: "auto",
+		SystemPrompt: "global system prompt that must be ignored",
+	}
+	accounts := service.NewAccountService(repo, cfg)
+	catalog := service.NewCatalogService(accounts, cfg)
+	ai := service.NewAIService(accounts, catalog, nil, cfg).WithConversationRunner(runner)
+
+	engine := gin.New()
+	v1 := engine.Group("/v1")
+	NewAIHandler(ai).RegisterRoutes(v1)
+	return engine, repo
+}
+
+func TestChatCompletionsRequiresHeaderAndStripsToolsAndHistory(t *testing.T) {
+	var captured []chatgpt.ConversationRequest
+	engine, repo := setupChatHandlerTest(t, func(ctx context.Context, token string, accountID string, cfg *config.Config, req chatgpt.ConversationRequest) (chatgpt.ConversationResult, error) {
+		captured = append(captured, req)
+		reply := "reply-" + string(rune('0'+len(captured)))
+		if req.Delta != nil {
+			if err := req.Delta(reply); err != nil {
+				return chatgpt.ConversationResult{}, err
+			}
+		}
+		return chatgpt.ConversationResult{
+			ConversationID: "cgpt-conv-100",
+			MessageID:      "assistant-id-" + string(rune('0'+len(captured))),
+		}, nil
+	})
+
+	// 1. Missing X-Conversation-Id -> 400
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("missing header status = %d, body = %s", w.Code, w.Body.String())
+	}
+
+	// 2. No user role message -> 400
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","messages":[{"role":"system","content":"sys only"},{"role":"assistant","content":"prev"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Conversation-Id", "client-conv-1")
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("missing user message status = %d, body = %s", w.Code, w.Body.String())
+	}
+
+	// 3. Multi-turn + system + tools -> strips tools, drops system & old turns, forwards only last user message
+	payload, _ := json.Marshal(map[string]any{
+		"model": "auto",
+		"messages": []any{
+			map[string]any{"role": "system", "content": "client system prompt"},
+			map[string]any{"role": "user", "content": "old question"},
+			map[string]any{"role": "assistant", "content": "old answer"},
+			map[string]any{"role": "user", "content": "latest question"},
+		},
+		"tools": []any{
+			map[string]any{"type": "function", "function": map[string]any{"name": "get_weather", "parameters": map[string]any{"type": "object"}}},
+			map[string]any{"type": "web_search"},
+		},
+		"tool_choice": "required",
+	})
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Conversation-Id", "client-conv-1")
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("turn 1 status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if len(captured) != 1 {
+		t.Fatalf("captured = %d, want 1", len(captured))
+	}
+	if captured[0].Search {
+		t.Fatal("search should not be enabled from stripped tools")
+	}
+	if len(captured[0].Messages) != 1 || captured[0].Messages[0]["role"] != "user" || captured[0].Messages[0]["content"] != "latest question" {
+		t.Fatalf("unexpected forwarded messages: %#v", captured[0].Messages)
+	}
+	var resp1 map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &resp1); err != nil {
+		t.Fatal(err)
+	}
+	choice1 := resp1["choices"].([]any)[0].(map[string]any)
+	if choice1["finish_reason"] != "stop" {
+		t.Fatalf("finish_reason = %v, want stop", choice1["finish_reason"])
+	}
+	if choice1["message"].(map[string]any)["tool_calls"] != nil {
+		t.Fatalf("tool_calls should not be emitted: %#v", choice1)
+	}
+
+	// 4. Streaming second turn reuses the mapped conversation_id & parent_message_id
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","stream":true,"messages":[{"role":"system","content":"ignored"},{"role":"user","content":"second turn"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Conversation-Id", "client-conv-1")
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("turn 2 status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if len(captured) != 2 {
+		t.Fatalf("captured = %d, want 2", len(captured))
+	}
+	if captured[1].ConversationID != "cgpt-conv-100" || captured[1].ParentMessageID != "assistant-id-1" {
+		t.Fatalf("turn 2 did not reuse conversation: %#v", captured[1])
+	}
+	if !strings.Contains(w.Body.String(), "reply-2") || !strings.Contains(w.Body.String(), "data: [DONE]") {
+		t.Fatalf("unexpected SSE body: %s", w.Body.String())
+	}
+
+	// 5. Disabling the bound account causes HTTP 409 Conflict even when stream=true
+	if _, err := repo.UpdateAccount(context.Background(), "user@example.com", map[string]any{"status": "禁用"}); err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","stream":true,"messages":[{"role":"user","content":"third turn"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Conversation-Id", "client-conv-1")
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("disabled pinned account status = %d, want 409, body = %s", w.Code, w.Body.String())
+	}
+}

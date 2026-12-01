@@ -37,10 +37,10 @@ func TestOpenAIHTTPIntegration(t *testing.T) {
 
 	for _, stream := range []bool{false, true} {
 		t.Run("chat", func(t *testing.T) {
-			response := api.json(t, "/v1/chat/completions", map[string]any{
+			response := api.request(t, http.MethodPost, "/v1/chat/completions", jsonBody(t, map[string]any{
 				"model": "auto", "stream": stream, "stream_options": map[string]any{"include_usage": true},
 				"messages": []any{map[string]any{"role": "user", "content": "请简单介绍一下你自己。"}},
-			})
+			}), map[string]string{"Content-Type": "application/json", "X-Conversation-Id": "integration-chat"})
 			if !stream {
 				payload := decodeResponse(t, response)
 				if choices, _ := payload["choices"].([]any); len(choices) == 0 {
@@ -176,22 +176,6 @@ func TestToolCallHTTPIntegration(t *testing.T) {
 	parameters := map[string]any{"type": "object", "properties": map[string]any{"city": map[string]any{"type": "string"}}, "required": []string{"city"}}
 	add := map[string]any{"type": "object", "properties": map[string]any{"left": map[string]any{"type": "number"}, "right": map[string]any{"type": "number"}}, "required": []string{"left", "right"}}
 	prompt := "查询上海现在的天气，并计算 1+1。必须分别调用 get_weather 和 add 两个工具，不要直接回答。"
-
-	t.Run("chat completions", func(t *testing.T) {
-		payload := decodeResponse(t, api.json(t, "/v1/chat/completions", map[string]any{
-			"model": "auto", "messages": []any{map[string]any{"role": "user", "content": prompt}},
-			"tools": []any{
-				map[string]any{"type": "function", "function": map[string]any{"name": "get_weather", "parameters": parameters}},
-				map[string]any{"type": "function", "function": map[string]any{"name": "add", "parameters": add}},
-			},
-			"tool_choice": "required",
-		}))
-		choice := payload["choices"].([]any)[0].(map[string]any)
-		if choice["finish_reason"] != "tool_calls" {
-			t.Fatalf("invalid tool response: %#v", payload)
-		}
-		assertToolNames(t, choice["message"].(map[string]any)["tool_calls"], "function")
-	})
 
 	t.Run("responses", func(t *testing.T) {
 		payload := decodeResponse(t, api.json(t, "/v1/responses", map[string]any{

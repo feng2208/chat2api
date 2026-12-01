@@ -38,11 +38,18 @@ func (h *AIHandler) RegisterRoutes(router *gin.RouterGroup) {
 }
 
 func (h *AIHandler) chat(c *gin.Context) {
+	conversationKey := strings.TrimSpace(c.GetHeader("X-Conversation-Id"))
+	if conversationKey == "" {
+		writeError(c, http.StatusBadRequest, errors.New("X-Conversation-Id header is required"))
+		return
+	}
 	var body map[string]any
 	if err := c.ShouldBindJSON(&body); err != nil {
 		writeError(c, http.StatusBadRequest, err)
 		return
 	}
+	delete(body, "tools")
+	delete(body, "tool_choice")
 	model, _ := body["model"].(string)
 	if model == "" {
 		model = "auto"
@@ -58,16 +65,19 @@ func (h *AIHandler) chat(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, errors.New("messages or prompt is required"))
 		return
 	}
+	lastUser, ok := lastUserMessage(messages)
+	if !ok {
+		writeError(c, http.StatusBadRequest, errors.New("a user message is required"))
+		return
+	}
+	messages = []map[string]any{lastUser}
 	if err := decodeMessageImages(c.Request.Context(), messages); err != nil {
 		writeError(c, http.StatusBadRequest, err)
 		return
 	}
-	functionTools := hasFunctionTools(body["tools"])
-	messages = h.service.PrepareMessages(messages)
-	messages = protocol.WithToolPrompt(messages, body["tools"], body["tool_choice"])
 	stream, _ := body["stream"].(bool)
 	effort := thinkingEffort(body)
-	search := protocol.WebSearchRequested(body) && !protocol.HasUnsupportedTools(body["tools"], map[string]bool{"web_search": true, "web_search_preview": true, "web_search_preview_2025_03_11": true})
+	search := protocol.WebSearchRequested(body)
 	if search && protocol.SearchQuery(messages) == "" {
 		writeError(c, http.StatusBadRequest, errors.New("messages or prompt is required for web search"))
 		return
@@ -104,94 +114,51 @@ func (h *AIHandler) chat(c *gin.Context) {
 		c.Writer.Flush()
 		return
 	}
-	cacheKey := h.service.ProtocolCacheKey("chat.completions", body, messages, stream)
 	if stream {
-		var cached []gin.H
-		if !search && h.service.CachedProtocol(cacheKey, true, &cached) {
-			startSSE(c)
-			for _, event := range cached {
-				writeSSE(c, event)
-			}
-			c.Writer.WriteString("data: [DONE]\n\n")
-			c.Writer.Flush()
-			return
-		}
 		id, created := service.NewID("chatcmpl-"), time.Now().Unix()
-		startSSE(c)
-		events := []gin.H{}
-		emit := func(event gin.H) {
-			events = append(events, event)
-			writeSSE(c, event)
+		sseStarted := false
+		ensureSSE := func() {
+			if sseStarted {
+				return
+			}
+			sseStarted = true
+			startSSE(c)
+			writeSSE(c, gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]string{"role": "assistant"}, "finish_reason": nil}}})
 		}
-		emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]string{"role": "assistant"}, "finish_reason": nil}}})
 		output := strings.Builder{}
-		success := true
-		if functionTools {
-			text, err := h.service.Text(c.Request.Context(), model, messages, effort, search, nil)
-			output.WriteString(text)
-			calls := protocol.ParseToolCalls(text)
-			if err != nil {
-				success = false
-				emit(gin.H{"error": gin.H{"message": err.Error(), "type": "upstream_error"}})
-			} else {
-				delta := gin.H{"content": protocol.VisibleToolText(text)}
-				if len(calls) > 0 {
-					delta["tool_calls"] = openAIToolCalls(calls)
-				}
-				emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}}})
-				reason := "stop"
-				if len(calls) > 0 {
-					reason = "tool_calls"
-				}
-				emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": reason}}})
+		_, err := h.service.TextWithConversation(c.Request.Context(), conversationKey, model, messages, effort, search, func(delta string) error {
+			ensureSSE()
+			output.WriteString(delta)
+			writeSSE(c, gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]string{"content": delta}, "finish_reason": nil}}})
+			return nil
+		})
+		if err != nil {
+			if !sseStarted {
+				writeTextError(c, err)
+				return
 			}
+			writeSSE(c, gin.H{"error": gin.H{"message": err.Error(), "type": "upstream_error"}})
 		} else {
-			_, err := h.service.Text(c.Request.Context(), model, messages, effort, search, func(delta string) error {
-				output.WriteString(delta)
-				emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]string{"content": delta}, "finish_reason": nil}}})
-				return nil
-			})
-			if err != nil {
-				success = false
-				emit(gin.H{"error": gin.H{"message": err.Error(), "type": "upstream_error"}})
-			} else {
-				emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}})
+			ensureSSE()
+			writeSSE(c, gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}})
+			if includeUsage {
+				writeSSE(c, gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{}, "usage": service.CompletionUsage(messages, output.String(), model)})
 			}
-		}
-		if includeUsage {
-			emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{}, "usage": service.CompletionUsage(messages, output.String(), model)})
-		}
-		if success && !search {
-			h.service.StoreProtocol(cacheKey, true, events)
 		}
 		c.Writer.WriteString("data: [DONE]\n\n")
 		c.Writer.Flush()
 		return
 	}
-	var cached gin.H
-	if !search && h.service.CachedProtocol(cacheKey, false, &cached) {
-		c.JSON(http.StatusOK, cached)
-		return
-	}
 	id, created := service.NewID("chatcmpl-"), time.Now().Unix()
-	text, err := h.service.Text(c.Request.Context(), model, messages, effort, search, nil)
+	text, err := h.service.TextWithConversation(c.Request.Context(), conversationKey, model, messages, effort, search, nil)
 	if err != nil {
-		writeError(c, http.StatusBadGateway, err)
+		writeTextError(c, err)
 		return
 	}
 	message := gin.H{"role": "assistant", "content": text}
-	finish := "stop"
-	if functionTools {
-		calls := protocol.ParseToolCalls(text)
-		if len(calls) > 0 {
-			message["content"] = protocol.VisibleToolText(text)
-			message["tool_calls"] = openAIToolCalls(calls)
-			finish = "tool_calls"
-		}
-	}
 	response := gin.H{
 		"id": id, "object": "chat.completion", "created": created, "model": model,
-		"choices": []any{map[string]any{"index": 0, "message": message, "finish_reason": finish}},
+		"choices": []any{map[string]any{"index": 0, "message": message, "finish_reason": "stop"}},
 		"usage":   service.CompletionUsage(messages, text, model),
 	}
 	if search {
@@ -203,9 +170,6 @@ func (h *AIHandler) chat(c *gin.Context) {
 			}
 			message["annotations"] = items
 		}
-	}
-	if !search {
-		h.service.StoreProtocol(cacheKey, false, response)
 	}
 	c.JSON(http.StatusOK, response)
 }
@@ -890,13 +854,27 @@ func hasFunctionTools(value any) bool {
 	}
 	return false
 }
-func openAIToolCalls(calls []protocol.ToolCall) []gin.H {
-	result := make([]gin.H, 0, len(calls))
-	for index, call := range calls {
-		arguments, _ := json.Marshal(call.Arguments)
-		result = append(result, gin.H{"index": index, "id": service.NewID("call_"), "type": "function", "function": gin.H{"name": call.Name, "arguments": string(arguments)}})
+func lastUserMessage(messages []map[string]any) (map[string]any, bool) {
+	for index := len(messages) - 1; index >= 0; index-- {
+		role, _ := messages[index]["role"].(string)
+		if strings.EqualFold(strings.TrimSpace(role), "user") {
+			copied := make(map[string]any, len(messages[index]))
+			for key, value := range messages[index] {
+				copied[key] = value
+			}
+			copied["role"] = "user"
+			return copied, true
+		}
 	}
-	return result
+	return nil, false
+}
+
+func writeTextError(c *gin.Context, err error) {
+	if errors.Is(err, service.ErrPinnedAccountUnavailable) {
+		writeError(c, http.StatusConflict, err)
+		return
+	}
+	writeError(c, http.StatusBadGateway, err)
 }
 func decodeMessageImages(ctx context.Context, messages []map[string]any) error {
 	for _, message := range messages {

@@ -110,6 +110,25 @@ func (s *AccountService) MarkTextUsed(ctx context.Context, token string) error {
 	return err
 }
 
+var ErrPinnedAccountUnavailable = errors.New("bound account is unavailable")
+
+func (s *AccountService) PinnedTextToken(ctx context.Context, email string, accountTypes map[string]bool, model string) (string, error) {
+	item, err := s.repo.AccountByEmail(ctx, email)
+	if errors.Is(err, repository.ErrNotFound) {
+		return "", fmt.Errorf("%w: account %q not found", ErrPinnedAccountUnavailable, email)
+	}
+	if err != nil {
+		return "", err
+	}
+	if item.AccessToken == "" || item.Status == "禁用" || item.Status == "异常" {
+		return "", fmt.Errorf("%w: account %q status is %q", ErrPinnedAccountUnavailable, email, item.Status)
+	}
+	if accountTypes != nil && !accountTypes[item.Type] {
+		return "", fmt.Errorf("%w: model %q is not available to bound account %q", ErrPinnedAccountUnavailable, model, email)
+	}
+	return s.refreshToken(ctx, item, false)
+}
+
 func (s *AccountService) TextTokenForModel(ctx context.Context, excluded map[string]bool, accountTypes map[string]bool, model string) (string, error) {
 	var types []string
 	if accountTypes != nil {

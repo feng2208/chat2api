@@ -23,17 +23,29 @@ import (
 
 	"github.com/basketikun/chatgpt2api/internal/config"
 	"github.com/basketikun/chatgpt2api/internal/protocol"
+	"github.com/basketikun/chatgpt2api/internal/repository"
 	chatgpt "github.com/basketikun/chatgpt2api/internal/upstream"
 	"github.com/disintegration/imaging"
 )
 
+type ConversationRunner func(ctx context.Context, token string, accountID string, cfg *config.Config, req chatgpt.ConversationRequest) (chatgpt.ConversationResult, error)
+
+type conversationMutex struct {
+	mu   sync.Mutex
+	refs int
+}
+
 type AIService struct {
-	accounts *AccountService
-	catalog  *CatalogService
-	images   *ImageService
-	config   *config.Config
-	cacheMu  sync.Mutex
-	cache    map[string]cachedProtocol
+	accounts    *AccountService
+	catalog     *CatalogService
+	images      *ImageService
+	config      *config.Config
+	repo        *repository.Repository
+	cacheMu     sync.Mutex
+	cache       map[string]cachedProtocol
+	convLocksMu sync.Mutex
+	convLocks   map[string]*conversationMutex
+	runConv     ConversationRunner
 }
 
 type cachedProtocol struct {
@@ -77,7 +89,257 @@ type ImageError struct {
 func (e *ImageError) Error() string { return e.Err.Error() }
 
 func NewAIService(accounts *AccountService, catalog *CatalogService, images *ImageService, config *config.Config) *AIService {
-	return &AIService{accounts: accounts, catalog: catalog, images: images, config: config, cache: map[string]cachedProtocol{}}
+	var repo *repository.Repository
+	if accounts != nil {
+		repo = accounts.repo
+	}
+	return &AIService{
+		accounts:  accounts,
+		catalog:   catalog,
+		images:    images,
+		config:    config,
+		repo:      repo,
+		cache:     map[string]cachedProtocol{},
+		convLocks: map[string]*conversationMutex{},
+		runConv:   defaultConversationRunner,
+	}
+}
+
+func defaultConversationRunner(ctx context.Context, token string, accountID string, cfg *config.Config, req chatgpt.ConversationRequest) (chatgpt.ConversationResult, error) {
+	return chatgpt.NewOpenAIBackendAPI(token, cfg).WithAccountID(accountID).RunConversation(ctx, req)
+}
+
+func (s *AIService) WithConversationRunner(runner ConversationRunner) *AIService {
+	if runner != nil {
+		s.runConv = runner
+	}
+	return s
+}
+
+func (s *AIService) conversationRunner() ConversationRunner {
+	if s.runConv != nil {
+		return s.runConv
+	}
+	return defaultConversationRunner
+}
+
+func (s *AIService) lockConversation(externalID string) func() {
+	s.convLocksMu.Lock()
+	if s.convLocks == nil {
+		s.convLocks = map[string]*conversationMutex{}
+	}
+	entry, ok := s.convLocks[externalID]
+	if !ok {
+		entry = &conversationMutex{}
+		s.convLocks[externalID] = entry
+	}
+	entry.refs++
+	s.convLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.convLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && s.convLocks[externalID] == entry {
+			delete(s.convLocks, externalID)
+		}
+		s.convLocksMu.Unlock()
+	}
+}
+
+func (s *AIService) TextWithConversation(ctx context.Context, externalID string, modelName string, messages []map[string]any, effort string, search bool, delta func(string) error) (string, error) {
+	externalID = strings.TrimSpace(externalID)
+	if externalID == "" {
+		return "", errors.New("X-Conversation-Id header is required")
+	}
+	if s.repo == nil {
+		return "", errors.New("conversation repository is not configured")
+	}
+	if modelName == "" {
+		modelName = s.config.DefaultModel
+	}
+	backendModel := modelName
+	if search {
+		backendModel = s.config.DefaultModel
+	}
+	var accountTypes map[string]bool
+	if backendModel != "auto" {
+		var err error
+		accountTypes, err = s.catalog.AccountTypesForModel(ctx, backendModel)
+		if err != nil {
+			return "", err
+		}
+	}
+	unlock := s.lockConversation(externalID)
+	defer unlock()
+
+	binding, bindErr := s.repo.ConversationByExternalID(ctx, externalID)
+	if bindErr != nil && !errors.Is(bindErr, repository.ErrNotFound) {
+		return "", bindErr
+	}
+	if errors.Is(bindErr, repository.ErrNotFound) {
+		return s.startBoundConversation(ctx, externalID, backendModel, accountTypes, messages, effort, search, delta)
+	}
+	return s.continueBoundConversation(ctx, binding, backendModel, accountTypes, messages, effort, search, delta)
+}
+
+func (s *AIService) startBoundConversation(ctx context.Context, externalID string, backendModel string, accountTypes map[string]bool, messages []map[string]any, effort string, search bool, delta func(string) error) (string, error) {
+	output := strings.Builder{}
+	var err error
+	attempted := map[string]bool{}
+	runner := s.conversationRunner()
+	for {
+		token, tokenErr := s.accounts.TextTokenForModel(ctx, attempted, accountTypes, backendModel)
+		if tokenErr != nil {
+			err = tokenErr
+			break
+		}
+		attempted[token] = true
+		account, accountErr := s.accounts.Account(ctx, token)
+		if accountErr != nil {
+			err = accountErr
+			break
+		}
+		email := ""
+		if account.Email != nil {
+			email = *account.Email
+		}
+		if email == "" {
+			email = tokenEmail(token)
+		}
+		emitted := false
+		raw, clean := "", ""
+		result, runErr := runner(ctx, token, account.AccountID, s.config, chatgpt.ConversationRequest{
+			Messages:    messages,
+			Model:       backendModel,
+			Effort:      effort,
+			Search:      search,
+			RequireText: true,
+			Delta: func(value string) error {
+				emitted = true
+				if search {
+					raw += value
+					next := protocol.CleanSearchText(raw)
+					if !strings.HasPrefix(next, clean) {
+						return nil
+					}
+					value = strings.TrimPrefix(next, clean)
+					clean = next
+					if value == "" {
+						return nil
+					}
+				}
+				output.WriteString(value)
+				if delta != nil {
+					return delta(value)
+				}
+				return nil
+			},
+		})
+		err = runErr
+		if err == nil {
+			s.accounts.MarkTextUsed(ctx, token)
+			if result.ConversationID == "" {
+				return output.String(), errors.New("upstream did not return conversation_id")
+			}
+			if _, saveErr := s.repo.SaveConversation(ctx, repository.Conversation{
+				ExternalID:      externalID,
+				ConversationID:  result.ConversationID,
+				ParentMessageID: result.MessageID,
+				AccountEmail:    email,
+			}); saveErr != nil {
+				return output.String(), saveErr
+			}
+			break
+		}
+		s.accounts.RecordTextError(ctx, token, err)
+		slog.Warn("upstream bound conversation start failed", "account", email, "model", backendModel, "external_id", externalID, "response_started", emitted, "error", err)
+		if emitted || !invalidTokenError(err) {
+			break
+		}
+		refreshed, refreshErr := s.accounts.RefreshToken(ctx, token, true)
+		if refreshErr == nil && refreshed != "" && refreshed != token && !attempted[refreshed] {
+			continue
+		}
+		s.accounts.RemoveInvalid(ctx, token)
+	}
+	return output.String(), err
+}
+
+func (s *AIService) continueBoundConversation(ctx context.Context, binding repository.Conversation, backendModel string, accountTypes map[string]bool, messages []map[string]any, effort string, search bool, delta func(string) error) (string, error) {
+	token, err := s.accounts.PinnedTextToken(ctx, binding.AccountEmail, accountTypes, backendModel)
+	if err != nil {
+		return "", err
+	}
+	runner := s.conversationRunner()
+	refreshedTried := false
+	for {
+		account, accountErr := s.accounts.Account(ctx, token)
+		if accountErr != nil {
+			return "", fmt.Errorf("%w: %v", ErrPinnedAccountUnavailable, accountErr)
+		}
+		output := strings.Builder{}
+		emitted := false
+		raw, clean := "", ""
+		result, runErr := runner(ctx, token, account.AccountID, s.config, chatgpt.ConversationRequest{
+			Messages:        messages,
+			Model:           backendModel,
+			Effort:          effort,
+			Search:          search,
+			RequireText:     true,
+			ConversationID:  binding.ConversationID,
+			ParentMessageID: binding.ParentMessageID,
+			Delta: func(value string) error {
+				emitted = true
+				if search {
+					raw += value
+					next := protocol.CleanSearchText(raw)
+					if !strings.HasPrefix(next, clean) {
+						return nil
+					}
+					value = strings.TrimPrefix(next, clean)
+					clean = next
+					if value == "" {
+						return nil
+					}
+				}
+				output.WriteString(value)
+				if delta != nil {
+					return delta(value)
+				}
+				return nil
+			},
+		})
+		if runErr == nil {
+			s.accounts.MarkTextUsed(ctx, token)
+			if result.ConversationID != "" {
+				binding.ConversationID = result.ConversationID
+			}
+			if result.MessageID != "" {
+				binding.ParentMessageID = result.MessageID
+			}
+			if _, saveErr := s.repo.SaveConversation(ctx, binding); saveErr != nil {
+				return output.String(), saveErr
+			}
+			return output.String(), nil
+		}
+		s.accounts.RecordTextError(ctx, token, runErr)
+		slog.Warn("upstream bound conversation failed", "account", binding.AccountEmail, "model", backendModel, "external_id", binding.ExternalID, "response_started", emitted, "error", runErr)
+		if emitted || !invalidTokenError(runErr) {
+			return output.String(), runErr
+		}
+		if !refreshedTried {
+			refreshedTried = true
+			refreshed, refreshErr := s.accounts.RefreshToken(ctx, token, true)
+			if refreshErr == nil && refreshed != "" && refreshed != token {
+				token = refreshed
+				continue
+			}
+		}
+		s.accounts.RemoveInvalid(ctx, token)
+		return output.String(), fmt.Errorf("%w: %v", ErrPinnedAccountUnavailable, runErr)
+	}
 }
 
 func (s *AIService) Text(ctx context.Context, modelName string, messages []map[string]any, effort string, search bool, delta func(string) error) (string, error) {
