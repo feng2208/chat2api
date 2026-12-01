@@ -71,6 +71,12 @@ func TestRunConversationContinuationPayloads(t *testing.T) {
 	if convBodies[0]["parent_message_id"] != "client-created-root" {
 		t.Fatalf("new conversation parent_message_id = %v", convBodies[0]["parent_message_id"])
 	}
+	if hints, _ := prepareBodies[0]["system_hints"].([]any); len(hints) != 1 || hints[0] != "reason" {
+		t.Fatalf("prepare system_hints = %#v, want [reason]", prepareBodies[0]["system_hints"])
+	}
+	if hints, _ := convBodies[0]["system_hints"].([]any); len(hints) != 1 || hints[0] != "reason" {
+		t.Fatalf("conversation system_hints = %#v, want [reason]", convBodies[0]["system_hints"])
+	}
 
 	// Turn 2: explicit conversation_id and parent_message_id
 	res2, err := client.RunConversation(context.Background(), ConversationRequest{

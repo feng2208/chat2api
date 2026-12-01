@@ -233,6 +233,9 @@ func (u *OpenAIBackendAPI) RunConversation(ctx context.Context, req Conversation
 	}
 	traceID := uuid.NewString()
 	hints := append([]string(nil), req.Hints...)
+	if !containsString(hints, "picture_v2") && !containsString(hints, "reason") {
+		hints = append(hints, "reason")
+	}
 	if req.Search && !containsString(hints, "search") {
 		hints = append(hints, "search")
 	}
