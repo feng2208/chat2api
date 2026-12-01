@@ -510,20 +510,6 @@ func parseImageRequest(c *gin.Context) (service.ImageRequest, error) {
 		if err != nil {
 			return result, errors.New("stream must be a boolean")
 		}
-		if value := c.PostForm("history_id"); value != "" {
-			id, err := strconv.ParseInt(value, 10, 64)
-			if err != nil {
-				return result, err
-			}
-			result.HistoryID = &id
-		}
-		if value := c.PostForm("turn_id"); value != "" {
-			id, err := strconv.ParseInt(value, 10, 64)
-			if err != nil {
-				return result, err
-			}
-			result.TurnID = &id
-		}
 		for _, key := range []string{"image", "image[]", "images", "images[]", "image_url", "image_url[]"} {
 			for _, header := range c.Request.MultipartForm.File[key] {
 				file, err := header.Open()
@@ -611,14 +597,6 @@ func parseImageRequest(c *gin.Context) (service.ImageRequest, error) {
 	}
 	if value, ok := body["n"].(float64); ok && value != 0 {
 		result.Count = int(value)
-	}
-	if value, ok := body["history_id"].(float64); ok {
-		id := int64(value)
-		result.HistoryID = &id
-	}
-	if value, ok := body["turn_id"].(float64); ok {
-		id := int64(value)
-		result.TurnID = &id
 	}
 	result.Stream, _ = body["stream"].(bool)
 	for _, key := range []string{"images", "image", "image_url"} {
@@ -773,6 +751,7 @@ func imageReferences(value any) []imageReference {
 	}
 	return nil
 }
+
 // 图片地址只允许访问公网，拨号时校验解析后的真实地址，重定向和域名解析到内网同样会被拒绝
 var imageFetchClient = &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{DialContext: (&net.Dialer{Timeout: 10 * time.Second, Control: func(network string, address string, conn syscall.RawConn) error {
 	host, _, _ := net.SplitHostPort(address)
