@@ -43,6 +43,12 @@ func (h *AIHandler) chat(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, errors.New("X-Conversation-Id header is required"))
 		return
 	}
+	assistantMessageID := strings.TrimSpace(c.GetHeader("X-Assistant-Message-Id"))
+	if assistantMessageID == "" {
+		writeError(c, http.StatusBadRequest, errors.New("X-Assistant-Message-Id header is required"))
+		return
+	}
+	previousAssistantMessageID := strings.TrimSpace(c.GetHeader("X-Previous-Assistant-Message-Id"))
 	var body map[string]any
 	if err := c.ShouldBindJSON(&body); err != nil {
 		writeError(c, http.StatusBadRequest, err)
@@ -126,7 +132,16 @@ func (h *AIHandler) chat(c *gin.Context) {
 			writeSSE(c, gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]string{"role": "assistant"}, "finish_reason": nil}}})
 		}
 		output := strings.Builder{}
-		_, err := h.service.TextWithConversation(c.Request.Context(), conversationKey, model, messages, effort, search, func(delta string) error {
+		turn := service.ConversationTurn{
+			ExternalID:                 conversationKey,
+			AssistantMessageID:         assistantMessageID,
+			PreviousAssistantMessageID: previousAssistantMessageID,
+			Model:                      model,
+			Messages:                   messages,
+			Effort:                     effort,
+			Search:                     search,
+		}
+		_, err := h.service.TextWithConversation(c.Request.Context(), turn, func(delta string) error {
 			ensureSSE()
 			output.WriteString(delta)
 			writeSSE(c, gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]string{"content": delta}, "finish_reason": nil}}})
@@ -150,7 +165,15 @@ func (h *AIHandler) chat(c *gin.Context) {
 		return
 	}
 	id, created := service.NewID("chatcmpl-"), time.Now().Unix()
-	text, err := h.service.TextWithConversation(c.Request.Context(), conversationKey, model, messages, effort, search, nil)
+	text, err := h.service.TextWithConversation(c.Request.Context(), service.ConversationTurn{
+		ExternalID:                 conversationKey,
+		AssistantMessageID:         assistantMessageID,
+		PreviousAssistantMessageID: previousAssistantMessageID,
+		Model:                      model,
+		Messages:                   messages,
+		Effort:                     effort,
+		Search:                     search,
+	}, nil)
 	if err != nil {
 		writeTextError(c, err)
 		return
@@ -870,7 +893,7 @@ func lastUserMessage(messages []map[string]any) (map[string]any, bool) {
 }
 
 func writeTextError(c *gin.Context, err error) {
-	if errors.Is(err, service.ErrPinnedAccountUnavailable) {
+	if errors.Is(err, service.ErrPinnedAccountUnavailable) || errors.Is(err, service.ErrConversationMismatch) {
 		writeError(c, http.StatusConflict, err)
 		return
 	}

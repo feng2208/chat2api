@@ -69,12 +69,29 @@ func TestTextWithConversationLifecycleAndAccountPinning(t *testing.T) {
 		}, nil
 	}
 
-	if _, err := ai.TextWithConversation(ctx, "  ", "auto", []map[string]any{{"role": "user", "content": "hi"}}, "", false, nil); err == nil {
+	if _, err := ai.TextWithConversation(ctx, ConversationTurn{ExternalID: "  ", AssistantMessageID: "a1", Model: "auto", Messages: []map[string]any{{"role": "user", "content": "hi"}}}, nil); err == nil {
 		t.Fatal("expected error for blank X-Conversation-Id")
 	}
+	if _, err := ai.TextWithConversation(ctx, ConversationTurn{ExternalID: "session-1", AssistantMessageID: "  ", Model: "auto", Messages: []map[string]any{{"role": "user", "content": "hi"}}}, nil); err == nil {
+		t.Fatal("expected error for blank X-Assistant-Message-Id")
+	}
+	if _, err := ai.TextWithConversation(ctx, ConversationTurn{
+		ExternalID:                 "session-1",
+		AssistantMessageID:         "a1",
+		PreviousAssistantMessageID: "other-provider-msg",
+		Model:                      "auto",
+		Messages:                   []map[string]any{{"role": "user", "content": "hi"}},
+	}, nil); !errors.Is(err, ErrConversationMismatch) {
+		t.Fatalf("expected ErrConversationMismatch on first turn with non-empty previous id, got %v", err)
+	}
 
-	// Turn 1: picks account A (lowest id) and creates binding
-	out1, err := ai.TextWithConversation(ctx, "session-1", "auto", []map[string]any{{"role": "user", "content": "first"}}, "", false, nil)
+	// Turn 1: picks account A (lowest id) and creates binding with a1
+	out1, err := ai.TextWithConversation(ctx, ConversationTurn{
+		ExternalID:         "session-1",
+		AssistantMessageID: "a1",
+		Model:              "auto",
+		Messages:           []map[string]any{{"role": "user", "content": "first"}},
+	}, nil)
 	if err != nil {
 		t.Fatalf("turn 1: %v", err)
 	}
@@ -85,8 +102,31 @@ func TestTextWithConversationLifecycleAndAccountPinning(t *testing.T) {
 		t.Fatalf("unexpected turn 1 call: %#v", calls)
 	}
 
-	// Turn 2: account A now has a newer last_used_at than account B, yet session-1 MUST stay pinned to account A!
-	out2, err := ai.TextWithConversation(ctx, "session-1", "auto", []map[string]any{{"role": "user", "content": "second"}}, "", false, nil)
+	// Turn 2 with mismatched or empty X-Previous-Assistant-Message-Id MUST reject with ErrConversationMismatch
+	for _, prev := range []string{"", "wrong-id"} {
+		_, err := ai.TextWithConversation(ctx, ConversationTurn{
+			ExternalID:                 "session-1",
+			AssistantMessageID:         "a2",
+			PreviousAssistantMessageID: prev,
+			Model:                      "auto",
+			Messages:                   []map[string]any{{"role": "user", "content": "bad"}},
+		}, nil)
+		if !errors.Is(err, ErrConversationMismatch) {
+			t.Fatalf("prev=%q: expected ErrConversationMismatch, got %v", prev, err)
+		}
+	}
+	if len(calls) != 1 {
+		t.Fatalf("mismatch should not hit upstream, got %d calls", len(calls))
+	}
+
+	// Turn 2 with matching previous id a1 stays pinned to account A and saves a2
+	out2, err := ai.TextWithConversation(ctx, ConversationTurn{
+		ExternalID:                 "session-1",
+		AssistantMessageID:         "a2",
+		PreviousAssistantMessageID: "a1",
+		Model:                      "auto",
+		Messages:                   []map[string]any{{"role": "user", "content": "second"}},
+	}, nil)
 	if err != nil {
 		t.Fatalf("turn 2: %v", err)
 	}
@@ -97,16 +137,37 @@ func TestTextWithConversationLifecycleAndAccountPinning(t *testing.T) {
 		t.Fatalf("unexpected turn 2 call: %#v", calls[1])
 	}
 
+	// Failed turn 3 MUST NOT overwrite LastAssistantMessageID (remains a2)
+	ai.runConv = func(ctx context.Context, token string, accountID string, cfg *config.Config, req chatgpt.ConversationRequest) (chatgpt.ConversationResult, error) {
+		return chatgpt.ConversationResult{}, errors.New("temporary upstream failure")
+	}
+	if _, err := ai.TextWithConversation(ctx, ConversationTurn{
+		ExternalID:                 "session-1",
+		AssistantMessageID:         "a3-failed",
+		PreviousAssistantMessageID: "a2",
+		Model:                      "auto",
+		Messages:                   []map[string]any{{"role": "user", "content": "retryable"}},
+	}, nil); err == nil {
+		t.Fatal("expected upstream failure")
+	}
+	saved, err := repo.ConversationByExternalID(ctx, "session-1")
+	if err != nil || saved.LastAssistantMessageID != "a2" || saved.ParentMessageID != "assistant-msg-2" {
+		t.Fatalf("failed turn mutated binding: %#v, err=%v", saved, err)
+	}
+
 	// Disable pinned account A -> Turn 3 MUST error with ErrPinnedAccountUnavailable instead of failing over to B
 	if _, err := repo.UpdateAccount(ctx, emailA, map[string]any{"status": "禁用"}); err != nil {
 		t.Fatal(err)
 	}
-	_, err = ai.TextWithConversation(ctx, "session-1", "auto", []map[string]any{{"role": "user", "content": "third"}}, "", false, nil)
+	_, err = ai.TextWithConversation(ctx, ConversationTurn{
+		ExternalID:                 "session-1",
+		AssistantMessageID:         "a3",
+		PreviousAssistantMessageID: "a2",
+		Model:                      "auto",
+		Messages:                   []map[string]any{{"role": "user", "content": "third"}},
+	}, nil)
 	if !errors.Is(err, ErrPinnedAccountUnavailable) {
 		t.Fatalf("expected ErrPinnedAccountUnavailable when bound account is disabled, got %v", err)
-	}
-	if len(calls) != 2 {
-		t.Fatalf("should not invoke upstream when bound account is disabled, got %d calls", len(calls))
 	}
 
 	// Re-enable A with missing refresh capability and simulate 401 -> must fail pinned, not switch to B
@@ -117,7 +178,13 @@ func TestTextWithConversationLifecycleAndAccountPinning(t *testing.T) {
 		calls = append(calls, recordedCall{token: token, convID: req.ConversationID, parentID: req.ParentMessageID})
 		return chatgpt.ConversationResult{}, &chatgpt.UpstreamHTTPError{StatusCode: http.StatusUnauthorized, Context: "/backend-api/f/conversation"}
 	}
-	_, err = ai.TextWithConversation(ctx, "session-1", "auto", []map[string]any{{"role": "user", "content": "fourth"}}, "", false, nil)
+	_, err = ai.TextWithConversation(ctx, ConversationTurn{
+		ExternalID:                 "session-1",
+		AssistantMessageID:         "a4",
+		PreviousAssistantMessageID: "a2",
+		Model:                      "auto",
+		Messages:                   []map[string]any{{"role": "user", "content": "fourth"}},
+	}, nil)
 	if !errors.Is(err, ErrPinnedAccountUnavailable) {
 		t.Fatalf("expected ErrPinnedAccountUnavailable after unrefreshable 401, got %v", err)
 	}

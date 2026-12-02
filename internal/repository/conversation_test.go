@@ -20,10 +20,11 @@ func TestConversationRepositoryLifecycle(t *testing.T) {
 	}
 
 	created, err := repo.SaveConversation(ctx, Conversation{
-		ExternalID:      "ext-1",
-		ConversationID:  "cgpt-conv-1",
-		ParentMessageID: "msg-1",
-		AccountEmail:    "a@example.com",
+		ExternalID:             "ext-1",
+		ConversationID:         "cgpt-conv-1",
+		ParentMessageID:        "msg-1",
+		LastAssistantMessageID: "asst-1",
+		AccountEmail:           "a@example.com",
 	})
 	if err != nil {
 		t.Fatalf("SaveConversation(create): %v", err)
@@ -36,16 +37,17 @@ func TestConversationRepositoryLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ConversationByExternalID(ext-1): %v", err)
 	}
-	if loaded.ConversationID != "cgpt-conv-1" || loaded.ParentMessageID != "msg-1" || loaded.AccountEmail != "a@example.com" {
+	if loaded.ConversationID != "cgpt-conv-1" || loaded.ParentMessageID != "msg-1" || loaded.LastAssistantMessageID != "asst-1" || loaded.AccountEmail != "a@example.com" {
 		t.Fatalf("unexpected loaded record: %#v", loaded)
 	}
 
 	loaded.ParentMessageID = "msg-2"
+	loaded.LastAssistantMessageID = "asst-2"
 	updated, err := repo.SaveConversation(ctx, loaded)
 	if err != nil {
 		t.Fatalf("SaveConversation(update): %v", err)
 	}
-	if updated.ID != created.ID || updated.CreatedAt != created.CreatedAt || updated.ParentMessageID != "msg-2" {
+	if updated.ID != created.ID || updated.CreatedAt != created.CreatedAt || updated.ParentMessageID != "msg-2" || updated.LastAssistantMessageID != "asst-2" {
 		t.Fatalf("unexpected updated record: %#v", updated)
 	}
 }

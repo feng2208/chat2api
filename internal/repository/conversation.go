@@ -9,13 +9,14 @@ import (
 )
 
 type Conversation struct {
-	ID              int64  `gorm:"primaryKey"`
-	ExternalID      string `gorm:"size:255;uniqueIndex;not null"`
-	ConversationID  string `gorm:"size:255;not null"`
-	ParentMessageID string `gorm:"size:255;not null"`
-	AccountEmail    string `gorm:"size:255;not null"`
-	CreatedAt       string `gorm:"size:32;not null"`
-	UpdatedAt       string `gorm:"size:32;not null"`
+	ID                     int64  `gorm:"primaryKey"`
+	ExternalID             string `gorm:"size:255;uniqueIndex;not null"`
+	ConversationID         string `gorm:"size:255;not null"`
+	ParentMessageID        string `gorm:"size:255;not null"`
+	LastAssistantMessageID string `gorm:"size:255;not null;default:''"`
+	AccountEmail           string `gorm:"size:255;not null"`
+	CreatedAt              string `gorm:"size:32;not null"`
+	UpdatedAt              string `gorm:"size:32;not null"`
 }
 
 func (Conversation) TableName() string { return "conversations" }

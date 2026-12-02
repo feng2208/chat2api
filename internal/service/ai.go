@@ -148,19 +148,37 @@ func (s *AIService) lockConversation(externalID string) func() {
 	}
 }
 
-func (s *AIService) TextWithConversation(ctx context.Context, externalID string, modelName string, messages []map[string]any, effort string, search bool, delta func(string) error) (string, error) {
-	externalID = strings.TrimSpace(externalID)
-	if externalID == "" {
+var ErrConversationMismatch = errors.New("conversation continuity check failed")
+
+type ConversationTurn struct {
+	ExternalID                 string
+	AssistantMessageID         string
+	PreviousAssistantMessageID string
+	Model                      string
+	Messages                   []map[string]any
+	Effort                     string
+	Search                     bool
+}
+
+func (s *AIService) TextWithConversation(ctx context.Context, turn ConversationTurn, delta func(string) error) (string, error) {
+	turn.ExternalID = strings.TrimSpace(turn.ExternalID)
+	if turn.ExternalID == "" {
 		return "", errors.New("X-Conversation-Id header is required")
 	}
+	turn.AssistantMessageID = strings.TrimSpace(turn.AssistantMessageID)
+	if turn.AssistantMessageID == "" {
+		return "", errors.New("X-Assistant-Message-Id header is required")
+	}
+	turn.PreviousAssistantMessageID = strings.TrimSpace(turn.PreviousAssistantMessageID)
 	if s.repo == nil {
 		return "", errors.New("conversation repository is not configured")
 	}
+	modelName := turn.Model
 	if modelName == "" {
 		modelName = s.config.DefaultModel
 	}
 	backendModel := modelName
-	if search {
+	if turn.Search {
 		backendModel = s.config.DefaultModel
 	}
 	var accountTypes map[string]bool
@@ -171,20 +189,26 @@ func (s *AIService) TextWithConversation(ctx context.Context, externalID string,
 			return "", err
 		}
 	}
-	unlock := s.lockConversation(externalID)
+	unlock := s.lockConversation(turn.ExternalID)
 	defer unlock()
 
-	binding, bindErr := s.repo.ConversationByExternalID(ctx, externalID)
+	binding, bindErr := s.repo.ConversationByExternalID(ctx, turn.ExternalID)
 	if bindErr != nil && !errors.Is(bindErr, repository.ErrNotFound) {
 		return "", bindErr
 	}
 	if errors.Is(bindErr, repository.ErrNotFound) {
-		return s.startBoundConversation(ctx, externalID, backendModel, accountTypes, messages, effort, search, delta)
+		if turn.PreviousAssistantMessageID != "" {
+			return "", fmt.Errorf("%w: conversation %q has no prior record for X-Previous-Assistant-Message-Id %q", ErrConversationMismatch, turn.ExternalID, turn.PreviousAssistantMessageID)
+		}
+		return s.startBoundConversation(ctx, turn.ExternalID, turn.AssistantMessageID, backendModel, accountTypes, turn.Messages, turn.Effort, turn.Search, delta)
 	}
-	return s.continueBoundConversation(ctx, binding, backendModel, accountTypes, messages, effort, search, delta)
+	if turn.PreviousAssistantMessageID == "" || turn.PreviousAssistantMessageID != binding.LastAssistantMessageID {
+		return "", fmt.Errorf("%w: expected X-Previous-Assistant-Message-Id %q, got %q", ErrConversationMismatch, binding.LastAssistantMessageID, turn.PreviousAssistantMessageID)
+	}
+	return s.continueBoundConversation(ctx, binding, turn.AssistantMessageID, backendModel, accountTypes, turn.Messages, turn.Effort, turn.Search, delta)
 }
 
-func (s *AIService) startBoundConversation(ctx context.Context, externalID string, backendModel string, accountTypes map[string]bool, messages []map[string]any, effort string, search bool, delta func(string) error) (string, error) {
+func (s *AIService) startBoundConversation(ctx context.Context, externalID string, assistantMessageID string, backendModel string, accountTypes map[string]bool, messages []map[string]any, effort string, search bool, delta func(string) error) (string, error) {
 	output := strings.Builder{}
 	var err error
 	attempted := map[string]bool{}
@@ -244,10 +268,11 @@ func (s *AIService) startBoundConversation(ctx context.Context, externalID strin
 				return output.String(), errors.New("upstream did not return conversation_id")
 			}
 			if _, saveErr := s.repo.SaveConversation(ctx, repository.Conversation{
-				ExternalID:      externalID,
-				ConversationID:  result.ConversationID,
-				ParentMessageID: result.MessageID,
-				AccountEmail:    email,
+				ExternalID:             externalID,
+				ConversationID:         result.ConversationID,
+				ParentMessageID:        result.MessageID,
+				LastAssistantMessageID: assistantMessageID,
+				AccountEmail:           email,
 			}); saveErr != nil {
 				return output.String(), saveErr
 			}
@@ -267,7 +292,7 @@ func (s *AIService) startBoundConversation(ctx context.Context, externalID strin
 	return output.String(), err
 }
 
-func (s *AIService) continueBoundConversation(ctx context.Context, binding repository.Conversation, backendModel string, accountTypes map[string]bool, messages []map[string]any, effort string, search bool, delta func(string) error) (string, error) {
+func (s *AIService) continueBoundConversation(ctx context.Context, binding repository.Conversation, assistantMessageID string, backendModel string, accountTypes map[string]bool, messages []map[string]any, effort string, search bool, delta func(string) error) (string, error) {
 	token, err := s.accounts.PinnedTextToken(ctx, binding.AccountEmail, accountTypes, backendModel)
 	if err != nil {
 		return "", err
@@ -319,6 +344,7 @@ func (s *AIService) continueBoundConversation(ctx context.Context, binding repos
 			if result.MessageID != "" {
 				binding.ParentMessageID = result.MessageID
 			}
+			binding.LastAssistantMessageID = assistantMessageID
 			if _, saveErr := s.repo.SaveConversation(ctx, binding); saveErr != nil {
 				return output.String(), saveErr
 			}

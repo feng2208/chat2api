@@ -37,10 +37,14 @@ func TestOpenAIHTTPIntegration(t *testing.T) {
 
 	for _, stream := range []bool{false, true} {
 		t.Run("chat", func(t *testing.T) {
+			convID := "integration-chat-sync"
+			if stream {
+				convID = "integration-chat-stream"
+			}
 			response := api.request(t, http.MethodPost, "/v1/chat/completions", jsonBody(t, map[string]any{
 				"model": "auto", "stream": stream, "stream_options": map[string]any{"include_usage": true},
 				"messages": []any{map[string]any{"role": "user", "content": "请简单介绍一下你自己。"}},
-			}), map[string]string{"Content-Type": "application/json", "X-Conversation-Id": "integration-chat"})
+			}), map[string]string{"Content-Type": "application/json", "X-Conversation-Id": convID, "X-Assistant-Message-Id": "asst-" + convID})
 			if !stream {
 				payload := decodeResponse(t, response)
 				if choices, _ := payload["choices"].([]any); len(choices) == 0 {

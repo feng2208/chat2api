@@ -39,8 +39,9 @@ go run .
 
 - `GET /v1/models`：汇总当前可用模型列表（常见如 `auto`、`gpt-6`、`gpt-6-mini`、`gpt-5-6`、`gpt-5-6-mini`、`research` 以及生图模型 `gpt-image-2.6` 等，以实际返回为准）
 - `POST /v1/chat/completions`：有状态对话复用接口
-  - 请求头**必须携带** `X-Conversation-Id`（缺少或为空返回 `400`）
-  - 网关在数据库中持久化维护 `X-Conversation-Id` 与上游 `conversation_id`、`parent_message_id` 及绑定账号的映射关系
+  - 请求头**必须携带** `X-Conversation-Id` 与本轮 `X-Assistant-Message-Id`（缺少或为空返回 `400`），续接对话时必须携带 `X-Previous-Assistant-Message-Id`
+  - 首轮无记录时 `X-Previous-Assistant-Message-Id` 必须为空；续接时若与库中保存的上一轮 `X-Assistant-Message-Id` 不一致（如中途切换过其他 AI 提供商），直接返回 `409` 拒绝请求
+  - 网关在数据库中持久化维护 `X-Conversation-Id` 与上游 `conversation_id`、`parent_message_id`、上一轮 `last_assistant_message_id` 及绑定账号的映射关系，仅在成功回复后保存本轮 `X-Assistant-Message-Id`
   - 若原绑定账号被禁用、异常或删除，直接报错（`409`），不会切换到其他账号或新建对话
   - 每次请求仅提取最后一条 `user` 消息发送到上游，忽略 `system` 提示词与历史消息
   - 自动剥离请求体中的 `tools` 与 `tool_choice`，不向 ChatGPT 发送工具定义
@@ -87,13 +88,14 @@ curl http://localhost:3000/v1/models \
 <summary><code>POST /v1/chat/completions</code></summary>
 <br>
 
-面向对话复用与图片生成的 Chat Completions 兼容接口。请求时必须在请求头中提供 `X-Conversation-Id`。
+面向对话复用与图片生成的 Chat Completions 兼容接口。请求时必须在请求头中提供 `X-Conversation-Id` 与 `X-Assistant-Message-Id`；非首轮续接对话时还需提供 `X-Previous-Assistant-Message-Id` 以验证上一轮回复由本服务生成。
 
 ```bash
 curl http://localhost:3000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer <api-key>" \
   -H "X-Conversation-Id: my-session-001" \
+  -H "X-Assistant-Message-Id: msg-001" \
   -d '{
     "model": "auto",
     "messages": [
@@ -112,6 +114,8 @@ curl http://localhost:3000/v1/chat/completions \
 | 参数 | 说明 |
 |:---|:---|
 | `X-Conversation-Id`（请求头） | **必填**，客户端自定义的会话标识；首次请求自动新建 ChatGPT 对话并绑定账号，后续同 ID 请求继续在同一对话中执行 |
+| `X-Assistant-Message-Id`（请求头） | **必填**，本轮 AI 回复的消息 ID；仅在成功返回内容后保存，供下一轮校验 |
+| `X-Previous-Assistant-Message-Id`（请求头） | 上一轮 AI 回复的消息 ID；首轮必须为空或不传，续接轮次必须与服务保存的上一轮 `X-Assistant-Message-Id` 一致，否则返回 `409` |
 | `model` | 文本模型或图片模型（如 `gpt-image-2.6`） |
 | `messages` | 仅提取最后一条 `role: "user"` 消息发送给上游，不发送 `system` 与旧轮次历史 |
 | `tools` / `tool_choice` | 传入时会被服务端自动删除，不向 ChatGPT 发送 |

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -62,9 +63,14 @@ func setupChatHandlerTest(t *testing.T, runner service.ConversationRunner) (*gin
 	return engine, repo
 }
 
-func TestChatCompletionsRequiresHeaderAndStripsToolsAndHistory(t *testing.T) {
+func TestChatCompletionsRequiresHeadersAndContinuityAndStripsTools(t *testing.T) {
 	var captured []chatgpt.ConversationRequest
+	failNext := false
 	engine, repo := setupChatHandlerTest(t, func(ctx context.Context, token string, accountID string, cfg *config.Config, req chatgpt.ConversationRequest) (chatgpt.ConversationResult, error) {
+		if failNext {
+			failNext = false
+			return chatgpt.ConversationResult{}, errors.New("upstream error")
+		}
 		captured = append(captured, req)
 		reply := "reply-" + string(rune('0'+len(captured)))
 		if req.Delta != nil {
@@ -81,23 +87,47 @@ func TestChatCompletionsRequiresHeaderAndStripsToolsAndHistory(t *testing.T) {
 	// 1. Missing X-Conversation-Id -> 400
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"hi"}]}`))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Assistant-Message-Id", "msg-1")
 	w := httptest.NewRecorder()
 	engine.ServeHTTP(w, req)
 	if w.Code != http.StatusBadRequest {
-		t.Fatalf("missing header status = %d, body = %s", w.Code, w.Body.String())
+		t.Fatalf("missing X-Conversation-Id status = %d, body = %s", w.Code, w.Body.String())
 	}
 
-	// 2. No user role message -> 400
+	// 2. Missing X-Assistant-Message-Id -> 400
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Conversation-Id", "client-conv-1")
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("missing X-Assistant-Message-Id status = %d, body = %s", w.Code, w.Body.String())
+	}
+
+	// 3. First turn with non-empty X-Previous-Assistant-Message-Id -> 409
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Conversation-Id", "client-conv-1")
+	req.Header.Set("X-Assistant-Message-Id", "msg-1")
+	req.Header.Set("X-Previous-Assistant-Message-Id", "other-provider-0")
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("unexpected previous id on first turn status = %d, want 409, body = %s", w.Code, w.Body.String())
+	}
+
+	// 4. No user role message -> 400
 	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","messages":[{"role":"system","content":"sys only"},{"role":"assistant","content":"prev"}]}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Conversation-Id", "client-conv-1")
+	req.Header.Set("X-Assistant-Message-Id", "msg-1")
 	w = httptest.NewRecorder()
 	engine.ServeHTTP(w, req)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("missing user message status = %d, body = %s", w.Code, w.Body.String())
 	}
 
-	// 3. Multi-turn + system + tools -> strips tools, drops system & old turns, forwards only last user message
+	// 5. Turn 1: multi-turn + system + tools -> strips tools, drops system & old turns, forwards only last user message
 	payload, _ := json.Marshal(map[string]any{
 		"model": "auto",
 		"messages": []any{
@@ -115,6 +145,7 @@ func TestChatCompletionsRequiresHeaderAndStripsToolsAndHistory(t *testing.T) {
 	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(payload))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Conversation-Id", "client-conv-1")
+	req.Header.Set("X-Assistant-Message-Id", "msg-1")
 	w = httptest.NewRecorder()
 	engine.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -141,10 +172,43 @@ func TestChatCompletionsRequiresHeaderAndStripsToolsAndHistory(t *testing.T) {
 		t.Fatalf("tool_calls should not be emitted: %#v", choice1)
 	}
 
-	// 4. Streaming second turn reuses the mapped conversation_id & parent_message_id
+	// 6. Turn 2 with mismatched or missing X-Previous-Assistant-Message-Id (stream=true & stream=false) -> 409
+	for _, streamFlag := range []string{"false", "true"} {
+		for _, prev := range []string{"", "switched-provider-msg"} {
+			req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","stream":`+streamFlag+`,"messages":[{"role":"user","content":"second turn"}]}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Conversation-Id", "client-conv-1")
+			req.Header.Set("X-Assistant-Message-Id", "msg-2")
+			if prev != "" {
+				req.Header.Set("X-Previous-Assistant-Message-Id", prev)
+			}
+			w = httptest.NewRecorder()
+			engine.ServeHTTP(w, req)
+			if w.Code != http.StatusConflict {
+				t.Fatalf("stream=%s prev=%q status = %d, want 409, body = %s", streamFlag, prev, w.Code, w.Body.String())
+			}
+		}
+	}
+
+	// 7. Failed Turn 2 leaves stored assistant ID at msg-1
+	failNext = true
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"second turn fail"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Conversation-Id", "client-conv-1")
+	req.Header.Set("X-Assistant-Message-Id", "msg-2-failed")
+	req.Header.Set("X-Previous-Assistant-Message-Id", "msg-1")
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("failed turn status = %d, want 502, body = %s", w.Code, w.Body.String())
+	}
+
+	// 8. Streaming Turn 2 retry with previous=msg-1 succeeds and updates stored assistant ID to msg-2
 	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","stream":true,"messages":[{"role":"system","content":"ignored"},{"role":"user","content":"second turn"}]}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Conversation-Id", "client-conv-1")
+	req.Header.Set("X-Assistant-Message-Id", "msg-2")
+	req.Header.Set("X-Previous-Assistant-Message-Id", "msg-1")
 	w = httptest.NewRecorder()
 	engine.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -160,13 +224,15 @@ func TestChatCompletionsRequiresHeaderAndStripsToolsAndHistory(t *testing.T) {
 		t.Fatalf("unexpected SSE body: %s", w.Body.String())
 	}
 
-	// 5. Disabling the bound account causes HTTP 409 Conflict even when stream=true
+	// 9. Disabling the bound account causes HTTP 409 Conflict even when stream=true
 	if _, err := repo.UpdateAccount(context.Background(), "user@example.com", map[string]any{"status": "禁用"}); err != nil {
 		t.Fatal(err)
 	}
 	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","stream":true,"messages":[{"role":"user","content":"third turn"}]}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Conversation-Id", "client-conv-1")
+	req.Header.Set("X-Assistant-Message-Id", "msg-3")
+	req.Header.Set("X-Previous-Assistant-Message-Id", "msg-2")
 	w = httptest.NewRecorder()
 	engine.ServeHTTP(w, req)
 	if w.Code != http.StatusConflict {
