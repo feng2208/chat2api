@@ -1,18 +1,6 @@
 <h1 align="center">ChatGPT2API</h1>
 
-<p align="center">基于 Go 实现的轻量级 ChatGPT 网关服务，提供 OpenAI / Anthropic 兼容的 <code>/v1</code> 接口、多账号号池管理、Token 自动刷新、图片本地与 WebDAV 存储以及 Docker 自托管部署能力。</p>
-
-> [!WARNING]
-> 免责声明：
->
-> 本项目涉及对 ChatGPT 官网文本生成、图片生成、图片编辑与语音等相关接口的逆向研究，仅供个人学习、技术研究与非商业性技术交流使用。
->
-> - 严禁将本项目用于任何商业用途、盈利性使用、批量操作、自动化滥用或规模化调用。
-> - 严禁将本项目用于破坏市场秩序、恶意竞争、套利倒卖、二次售卖相关服务，以及任何违反 OpenAI 服务条款或当地法律法规的行为。
-> - 严禁将本项目用于生成、传播或协助生成违法、暴力、色情、未成年人相关内容，或用于诈骗、欺诈、骚扰等非法或不当用途。
-> - 使用者应自行承担全部风险，包括但不限于账号被限制、临时封禁或永久封禁以及因违规使用等所导致的法律责任。
-> - 使用本项目即视为你已充分理解并同意本免责声明全部内容；如因滥用、违规或违法使用造成任何后果，均由使用者自行承担。
-> - 请勿使用重要、常用或高价值账号进行测试。
+<p align="center">基于 Go 实现的轻量级 ChatGPT 网关服务，提供 OpenAI 兼容的 <code>/v1</code> 接口、多账号号池管理、Token 自动刷新、图片本地与 WebDAV 存储以及 Docker 自托管部署能力。</p>
 
 ## 快速开始
 
@@ -132,66 +120,6 @@ curl http://localhost:3000/v1/chat/completions \
 | `n` | 当 `model` 为图片模型时指定生成数量（`1-4`） |
 
 </details>
-</details>
-
-<details>
-<summary><code>POST /v1/responses</code></summary>
-<br>
-
-面向文本、函数工具、网页搜索和图片生成工具调用的 Responses API 兼容接口。
-
-```bash
-curl http://localhost:3000/v1/responses \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer <api-key>" \
-  -d '{
-    "model": "auto",
-    "input": "生成一张未来感城市天际线图片",
-    "tools": [
-      {
-        "type": "image_generation"
-      }
-    ]
-  }'
-```
-
-<details>
-<summary>字段说明</summary>
-<br>
-
-| 字段 | 说明 |
-|:---|:---|
-| `model` | 目标模型名 |
-| `input` | 字符串或消息数组 |
-| `tools` | 支持 `image_generation`、`web_search`、`web_search_preview`、`web_search_preview_2025_03_11` 及函数工具 |
-| `thinking_effort` / `reasoning.effort` | 可选，思考深度控制 |
-| `stream` | 是否启用 SSE 流式输出 |
-
-</details>
-</details>
-
-<details>
-<summary><code>POST /v1/messages</code></summary>
-<br>
-
-Anthropic Messages API 兼容接口。
-
-```bash
-curl http://localhost:3000/v1/messages \
-  -H "Content-Type: application/json" \
-  -H "x-api-key: <api-key>" \
-  -d '{
-    "model": "auto",
-    "max_tokens": 1024,
-    "messages": [
-      {
-        "role": "user",
-        "content": "你好"
-      }
-    ]
-  }'
-```
-
 </details>
 
 <details>
