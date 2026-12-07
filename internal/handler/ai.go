@@ -893,7 +893,11 @@ func lastUserMessage(messages []map[string]any) (map[string]any, bool) {
 }
 
 func writeTextError(c *gin.Context, err error) {
-	if errors.Is(err, service.ErrPinnedAccountUnavailable) || errors.Is(err, service.ErrConversationMismatch) {
+	if errors.Is(err, service.ErrConversationMismatch) {
+		writeError(c, http.StatusConflict, service.ErrConversationMismatch)
+		return
+	}
+	if errors.Is(err, service.ErrPinnedAccountUnavailable) {
 		writeError(c, http.StatusConflict, err)
 		return
 	}

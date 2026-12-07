@@ -148,7 +148,7 @@ func (s *AIService) lockConversation(externalID string) func() {
 	}
 }
 
-var ErrConversationMismatch = errors.New("conversation continuity check failed")
+var ErrConversationMismatch = errors.New("不能在对话中途切换到该模型，请选择其他模型")
 
 type ConversationTurn struct {
 	ExternalID                 string

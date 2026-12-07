@@ -112,8 +112,8 @@ func TestChatCompletionsRequiresHeadersAndContinuityAndStripsTools(t *testing.T)
 	req.Header.Set("X-Previous-Assistant-Message-Id", "other-provider-0")
 	w = httptest.NewRecorder()
 	engine.ServeHTTP(w, req)
-	if w.Code != http.StatusConflict {
-		t.Fatalf("unexpected previous id on first turn status = %d, want 409, body = %s", w.Code, w.Body.String())
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), service.ErrConversationMismatch.Error()) {
+		t.Fatalf("unexpected previous id on first turn status = %d, want 409 with message %q, body = %s", w.Code, service.ErrConversationMismatch.Error(), w.Body.String())
 	}
 
 	// 4. No user role message -> 400
@@ -184,8 +184,8 @@ func TestChatCompletionsRequiresHeadersAndContinuityAndStripsTools(t *testing.T)
 			}
 			w = httptest.NewRecorder()
 			engine.ServeHTTP(w, req)
-			if w.Code != http.StatusConflict {
-				t.Fatalf("stream=%s prev=%q status = %d, want 409, body = %s", streamFlag, prev, w.Code, w.Body.String())
+			if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), service.ErrConversationMismatch.Error()) {
+				t.Fatalf("stream=%s prev=%q status = %d, want 409 with message %q, body = %s", streamFlag, prev, w.Code, service.ErrConversationMismatch.Error(), w.Body.String())
 			}
 		}
 	}
