@@ -116,6 +116,10 @@ func readConversationSSEWithTextRequirement(reader io.Reader, delta func(string)
 // the stream, so callers that need to address that message afterwards (speech
 // synthesis) can skip a second round trip to fetch the conversation.
 func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, requireText bool, createdCallbacks ...func(string) error) (string, string, error) {
+	return readConversationSSEWithDebug(reader, delta, requireText, nil, createdCallbacks...)
+}
+
+func readConversationSSEWithDebug(reader io.Reader, delta func(string) error, requireText bool, onLine func(string), createdCallbacks ...func(string) error) (string, string, error) {
 	var created func(string) error
 	if len(createdCallbacks) > 0 {
 		created = createdCallbacks[0]
@@ -129,6 +133,9 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 	started, createdSent := false, false
 	for scanner.Scan() {
 		line := scanner.Text()
+		if onLine != nil {
+			onLine(line)
+		}
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}

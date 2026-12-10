@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -40,6 +41,7 @@ type OpenAIBackendOptions struct {
 	ImagePollTimeoutSeconds  float64
 	ImagePollIntervalSeconds float64
 	ImagePollInitialWait     float64
+	Debug                    bool
 }
 
 type OpenAIBackendAPI struct {
@@ -55,6 +57,8 @@ type OpenAIBackendAPI struct {
 	sessionID   string
 	build       string
 	version     string
+	debugWriter io.Writer
+	debugMu     sync.Mutex
 }
 
 type ClientProvider interface {
@@ -91,8 +95,16 @@ func (p *directTLSProvider) TLSClient(timeoutSeconds ...int) (tls_client.HttpCli
 }
 
 func NewOpenAIBackendAPI(token string, cfg *config.Config) *OpenAIBackendAPI {
-	options := OpenAIBackendOptions{DefaultUpstreamModelName: cfg.DefaultModel, DefaultThinkingEffort: cfg.ThinkingEffort, ImagePollTimeoutSeconds: float64(cfg.Image.PollTimeoutSeconds), ImagePollIntervalSeconds: cfg.Image.PollIntervalSeconds, ImagePollInitialWait: cfg.Image.PollInitialWaitSeconds}
-	return &OpenAIBackendAPI{baseURL: chatGPTBaseURL, accessToken: token, clients: defaultTLSProvider, options: options, deviceID: uuid.NewString(), sessionID: uuid.NewString(), build: defaultBuildNumber, version: defaultDataBuild}
+	options := OpenAIBackendOptions{DefaultUpstreamModelName: cfg.DefaultModel, DefaultThinkingEffort: cfg.ThinkingEffort, ImagePollTimeoutSeconds: float64(cfg.Image.PollTimeoutSeconds), ImagePollIntervalSeconds: cfg.Image.PollIntervalSeconds, ImagePollInitialWait: cfg.Image.PollInitialWaitSeconds, Debug: cfg.Debug}
+	return &OpenAIBackendAPI{baseURL: chatGPTBaseURL, accessToken: token, clients: defaultTLSProvider, options: options, deviceID: uuid.NewString(), sessionID: uuid.NewString(), build: defaultBuildNumber, version: defaultDataBuild, debugWriter: os.Stdout}
+}
+
+// WithDebugWriter overrides the destination for raw upstream debug output.
+func (u *OpenAIBackendAPI) WithDebugWriter(writer io.Writer) *OpenAIBackendAPI {
+	if writer != nil {
+		u.debugWriter = writer
+	}
+	return u
 }
 
 func (u *OpenAIBackendAPI) WithClientProvider(provider ClientProvider) *OpenAIBackendAPI {
@@ -256,7 +268,12 @@ func (u *OpenAIBackendAPI) RunConversation(ctx context.Context, req Conversation
 		return ConversationResult{}, err
 	}
 	defer response.Body.Close()
-	resolvedConversationID, messageID, err := readConversationSSEWithMessage(response.Body, req.Delta, req.RequireText, req.Created)
+	var onSSELine func(string)
+	if u.options.Debug {
+		u.writeDebug(fmt.Sprintf("[UPSTREAM SSE START] POST /backend-api/f/conversation (HTTP %d)\n", response.StatusCode))
+		onSSELine = u.logUpstreamSSELine
+	}
+	resolvedConversationID, messageID, err := readConversationSSEWithDebug(response.Body, req.Delta, req.RequireText, onSSELine, req.Created)
 	if resolvedConversationID == "" {
 		resolvedConversationID = conversationID
 	}
@@ -705,13 +722,99 @@ func (u *OpenAIBackendAPI) requestBody(ctx context.Context, method string, path 
 		return nil, err
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		if u.options.Debug {
+			raw, readErr := io.ReadAll(response.Body)
+			response.Body.Close()
+			if readErr != nil {
+				u.writeDebug(fmt.Sprintf("[UPSTREAM BODY] %s %s (HTTP %d): <read error: %v>\n", method, path, response.StatusCode, readErr))
+				if response.StatusCode == http.StatusUnauthorized {
+					return nil, ErrTokenInvalidated
+				}
+				return nil, &UpstreamHTTPError{Context: path, StatusCode: response.StatusCode, Body: readErr.Error()}
+			}
+			u.logUpstreamBody(method, path, response.StatusCode, response.Header.Get("Content-Type"), raw)
+			if response.StatusCode == http.StatusUnauthorized {
+				return nil, ErrTokenInvalidated
+			}
+			return nil, &UpstreamHTTPError{Context: path, StatusCode: response.StatusCode, Body: string(raw)}
+		}
 		if response.StatusCode == http.StatusUnauthorized {
 			response.Body.Close()
 			return nil, ErrTokenInvalidated
 		}
 		return nil, responseError(path, response)
 	}
+	if u.options.Debug {
+		respContentType := response.Header.Get("Content-Type")
+		if !isStreamingUpstreamResponse(method, path, respContentType) {
+			if shouldSkipBodyDebug(path, respContentType) {
+				u.writeDebug(fmt.Sprintf("[UPSTREAM BODY] %s %s (HTTP %d, %s): <non-text body omitted>\n", method, path, response.StatusCode, respContentType))
+			} else {
+				raw, readErr := io.ReadAll(response.Body)
+				response.Body.Close()
+				if readErr != nil {
+					u.writeDebug(fmt.Sprintf("[UPSTREAM BODY] %s %s (HTTP %d): <read error: %v>\n", method, path, response.StatusCode, readErr))
+					return nil, readErr
+				}
+				u.logUpstreamBody(method, path, response.StatusCode, respContentType, raw)
+				response.Body = io.NopCloser(bytes.NewReader(raw))
+			}
+		}
+	}
 	return response, nil
+}
+
+func (u *OpenAIBackendAPI) writeDebug(text string) {
+	if !u.options.Debug {
+		return
+	}
+	writer := u.debugWriter
+	if writer == nil {
+		writer = os.Stdout
+	}
+	u.debugMu.Lock()
+	defer u.debugMu.Unlock()
+	_, _ = io.WriteString(writer, text)
+}
+
+func (u *OpenAIBackendAPI) logUpstreamSSELine(line string) {
+	u.writeDebug("[UPSTREAM SSE] " + line + "\n")
+}
+
+func (u *OpenAIBackendAPI) logUpstreamBody(method string, path string, statusCode int, contentType string, body []byte) {
+	prefix := fmt.Sprintf("[UPSTREAM BODY] %s %s (HTTP %d", method, path, statusCode)
+	if contentType != "" {
+		prefix += ", " + contentType
+	}
+	prefix += ")"
+	if len(body) == 0 {
+		u.writeDebug(prefix + ": <empty>\n")
+		return
+	}
+	text := string(body)
+	if !strings.HasSuffix(text, "\n") {
+		text += "\n"
+	}
+	u.writeDebug(prefix + ":\n" + text)
+}
+
+func isStreamingUpstreamResponse(method string, path string, contentType string) bool {
+	lower := strings.ToLower(contentType)
+	if strings.Contains(lower, "text/event-stream") {
+		return true
+	}
+	if lower != "" {
+		return false
+	}
+	return method == http.MethodPost && path == "/backend-api/f/conversation"
+}
+
+func shouldSkipBodyDebug(path string, contentType string) bool {
+	lower := strings.ToLower(contentType)
+	if strings.HasPrefix(lower, "audio/") || strings.HasPrefix(lower, "image/") || strings.HasPrefix(lower, "video/") || strings.HasPrefix(lower, "application/octet-stream") {
+		return true
+	}
+	return path == "/" && strings.Contains(lower, "text/html")
 }
 
 // applyHeaders sets the browser-shaped headers the ChatGPT backend expects.

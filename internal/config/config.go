@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -23,6 +24,7 @@ type Config struct {
 	Image          ImageSettings   `yaml:"image" json:"image"`
 	Cache          CacheSettings   `yaml:"chat_completion_cache" json:"chat_completion_cache"`
 	MaxUploadMB    int64           `yaml:"max_upload_mb" json:"max_upload_mb"`
+	Debug          bool            `yaml:"debug" json:"debug"`
 	Port           string          `yaml:"-" json:"-"`
 	Bind           string          `yaml:"-" json:"-"`
 	Version        string          `yaml:"-" json:"-"`
@@ -100,6 +102,13 @@ func Load(path string) (*Config, error) {
 	}
 	if value := os.Getenv("PORT"); value != "" {
 		cfg.Port = value
+	}
+	if value := strings.TrimSpace(os.Getenv("DEBUG")); value != "" {
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return nil, fmt.Errorf("DEBUG 环境变量必须是布尔值（如 true/false/1/0）：%w", err)
+		}
+		cfg.Debug = parsed
 	}
 	// 监听地址。默认空 = 监听全部网卡(0.0.0.0)，与历史行为一致。
 	// 需要收紧到回环时设 BIND_ADDR=127.0.0.1；端口仍由 PORT 决定，不要写进 BIND_ADDR。

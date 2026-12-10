@@ -30,6 +30,7 @@ go run .
 - `BIND_ADDR`：监听地址（留空监听全部网卡，如仅允许本机访问可设为 `127.0.0.1`）
 - `CHATGPT2API_AUTH_KEY`：覆盖 `config.yaml` 中的 `api-key`
 - `DATABASE_URL`：数据库连接串，支持 `sqlite:///...`、PostgreSQL（`postgres://...` / `postgresql://...`）与 MySQL（`mysql://...`）
+- `DEBUG`：调试模式开关（`true`/`false`，覆盖 `config.yaml` 中的 `debug`），开启后向标准输出实时原样打印上游 SSE 每行及非流式响应体
 
 部署与升级见 [docs/deployment.md](docs/deployment.md)。
 

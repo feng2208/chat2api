@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"os/signal"
 	"syscall"
 	"time"
@@ -24,6 +26,9 @@ func main() {
 	cfg, err := config.Load("config.yaml")
 	if err != nil {
 		log.Fatal(err)
+	}
+	if cfg.Debug {
+		slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	}
 	repo, err := repository.Open(cfg.DatabaseURL)
 	if err != nil {
