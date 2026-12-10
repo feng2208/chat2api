@@ -131,6 +131,8 @@ func readConversationSSEWithDebug(reader io.Reader, delta func(string) error, re
 	channels := map[string]bool{}
 	upstreamError := ""
 	started, createdSent := false, false
+	hasActiveChannel, activeChannel := false, 0
+	hasTargetChannel, targetChannel := false, 0
 	for scanner.Scan() {
 		line := scanner.Text()
 		if onLine != nil {
@@ -147,6 +149,10 @@ func readConversationSSEWithDebug(reader io.Reader, delta func(string) error, re
 		if json.Unmarshal([]byte(value), &event) != nil {
 			eventCounts["invalid_json"]++
 			continue
+		}
+		if ch, ok := eventChannel(event); ok {
+			hasActiveChannel = true
+			activeChannel = ch
 		}
 		eventType, _ := event["type"].(string)
 		if eventType == "" {
@@ -193,10 +199,17 @@ func readConversationSSEWithDebug(reader io.Reader, delta func(string) error, re
 			if messageID == "" {
 				messageID = id
 			}
+			if !hasTargetChannel && hasActiveChannel {
+				hasTargetChannel = true
+				targetChannel = activeChannel
+			}
 			if value := messageText(message); value != "" {
 				text = value
 			}
 		} else if started {
+			if hasTargetChannel && hasActiveChannel && activeChannel != targetChannel {
+				continue
+			}
 			text = applyConversationTextPatch(event, current)
 		} else {
 			continue
@@ -249,6 +262,23 @@ func defaultUpstreamError(value string) string {
 	return value
 }
 
+func eventChannel(event map[string]any) (int, bool) {
+	raw, exists := event["c"]
+	if !exists || raw == nil {
+		return 0, false
+	}
+	switch value := raw.(type) {
+	case float64:
+		return int(value), true
+	case int:
+		return value, true
+	case int64:
+		return int(value), true
+	default:
+		return 0, false
+	}
+}
+
 func assistantMessage(event map[string]any) map[string]any {
 	candidates := []map[string]any{event}
 	if value, ok := event["v"].(map[string]any); ok {
@@ -260,7 +290,13 @@ func assistantMessage(event map[string]any) map[string]any {
 		metadata, _ := message["metadata"].(map[string]any)
 		recipient, _ := message["recipient"].(string)
 		channel, _ := message["channel"].(string)
-		if author["role"] == "assistant" && (metadata["is_visually_hidden_from_conversation"] != true || channel == "final") && (recipient == "" || recipient == "all") && (channel == "" || channel == "final") {
+		mergedMessageID, _ := metadata["merged_message_id"].(string)
+		if author["role"] == "assistant" &&
+			metadata["is_visually_hidden_from_conversation"] != true &&
+			metadata["is_message_fragment"] != true &&
+			mergedMessageID == "" &&
+			(recipient == "" || recipient == "all") &&
+			(channel == "" || channel == "final") {
 			return message
 		}
 	}
