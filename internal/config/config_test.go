@@ -82,3 +82,43 @@ func TestLoadDebug(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadStripTags(t *testing.T) {
+	cases := []struct {
+		name      string
+		yaml      string
+		want      []string
+		wantIsNil bool
+	}{
+		{name: "default Cite when omitted", yaml: "", want: []string{"Cite"}},
+		{name: "custom tags list", yaml: "strip_tags:\n  - Cite\n  - mytag\n", want: []string{"Cite", "mytag"}},
+		{name: "override tags list", yaml: "strip_tags:\n  - mytag\n", want: []string{"mytag"}},
+		{name: "explicitly empty list", yaml: "strip_tags: []\n", want: []string{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("CHATGPT2API_AUTH_KEY", "test-key")
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if tc.yaml != "" {
+				if err := os.WriteFile(path, []byte(tc.yaml), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatalf("Load() unexpected error: %v", err)
+			}
+			if cfg.StripTags == nil {
+				t.Fatalf("cfg.StripTags = nil, want non-nil %v", tc.want)
+			}
+			if len(cfg.StripTags) != len(tc.want) {
+				t.Fatalf("cfg.StripTags = %#v, want %#v", cfg.StripTags, tc.want)
+			}
+			for i := range tc.want {
+				if cfg.StripTags[i] != tc.want[i] {
+					t.Fatalf("cfg.StripTags[%d] = %q, want %q", i, cfg.StripTags[i], tc.want[i])
+				}
+			}
+		})
+	}
+}

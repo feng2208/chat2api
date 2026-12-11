@@ -244,7 +244,7 @@ func (s *AIService) startBoundConversation(ctx context.Context, externalID strin
 			email = tokenEmail(token)
 		}
 		emitted := false
-		raw, clean := "", ""
+		filter := newUpstreamTextFilter(s.stripTags(), search, &output, delta)
 		result, runErr := runner(ctx, token, account.AccountID, s.config, chatgpt.ConversationRequest{
 			Messages:    messages,
 			Model:       backendModel,
@@ -253,29 +253,16 @@ func (s *AIService) startBoundConversation(ctx context.Context, externalID strin
 			RequireText: true,
 			Delta: func(value string) error {
 				emitted = true
-				if search {
-					raw += value
-					next := protocol.CleanSearchText(raw)
-					if !strings.HasPrefix(next, clean) {
-						return nil
-					}
-					value = strings.TrimPrefix(next, clean)
-					clean = next
-					if value == "" {
-						return nil
-					}
-				}
-				output.WriteString(value)
-				if delta != nil {
-					return delta(value)
-				}
-				return nil
+				return filter.Write(value)
 			},
 		})
 		err = runErr
 		if err == nil {
 			s.accounts.MarkTextUsed(ctx, token)
 			citations = result.Citations
+			if flushErr := filter.Flush(); flushErr != nil {
+				return ConversationOutput{Text: output.String(), Citations: citations}, flushErr
+			}
 			if result.ConversationID == "" {
 				return ConversationOutput{Text: output.String(), Citations: citations}, errors.New("upstream did not return conversation_id")
 			}
@@ -318,7 +305,7 @@ func (s *AIService) continueBoundConversation(ctx context.Context, binding repos
 		}
 		output := strings.Builder{}
 		emitted := false
-		raw, clean := "", ""
+		filter := newUpstreamTextFilter(s.stripTags(), search, &output, delta)
 		result, runErr := runner(ctx, token, account.AccountID, s.config, chatgpt.ConversationRequest{
 			Messages:        messages,
 			Model:           backendModel,
@@ -329,27 +316,14 @@ func (s *AIService) continueBoundConversation(ctx context.Context, binding repos
 			ParentMessageID: binding.ParentMessageID,
 			Delta: func(value string) error {
 				emitted = true
-				if search {
-					raw += value
-					next := protocol.CleanSearchText(raw)
-					if !strings.HasPrefix(next, clean) {
-						return nil
-					}
-					value = strings.TrimPrefix(next, clean)
-					clean = next
-					if value == "" {
-						return nil
-					}
-				}
-				output.WriteString(value)
-				if delta != nil {
-					return delta(value)
-				}
-				return nil
+				return filter.Write(value)
 			},
 		})
 		if runErr == nil {
 			s.accounts.MarkTextUsed(ctx, token)
+			if flushErr := filter.Flush(); flushErr != nil {
+				return ConversationOutput{Text: output.String(), Citations: result.Citations}, flushErr
+			}
 			if result.ConversationID != "" {
 				binding.ConversationID = result.ConversationID
 			}
@@ -416,29 +390,16 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 		}
 		client := chatgpt.NewOpenAIBackendAPI(token, s.config).WithAccountID(account.AccountID)
 		emitted := false
-		raw, clean := "", ""
+		filter := newUpstreamTextFilter(s.stripTags(), search, &output, delta)
 		conversationID, err = client.StartConversation(ctx, messages, backendModel, effort, nil, search, func(value string) error {
 			emitted = true
-			if search {
-				raw += value
-				next := protocol.CleanSearchText(raw)
-				if !strings.HasPrefix(next, clean) {
-					return nil
-				}
-				value = strings.TrimPrefix(next, clean)
-				clean = next
-				if value == "" {
-					return nil
-				}
-			}
-			output.WriteString(value)
-			if delta != nil {
-				return delta(value)
-			}
-			return nil
+			return filter.Write(value)
 		})
 		if err == nil {
 			s.accounts.MarkTextUsed(ctx, token)
+			if flushErr := filter.Flush(); flushErr != nil {
+				return output.String(), flushErr
+			}
 			if s.config.Account.RemoveConversation && conversationID != "" {
 				client.DeleteConversation(context.Background(), conversationID)
 			}
@@ -456,6 +417,67 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 		s.accounts.RemoveInvalid(ctx, token)
 	}
 	return output.String(), err
+}
+
+func (s *AIService) stripTags() []string {
+	if s == nil || s.config == nil {
+		return nil
+	}
+	return s.config.StripTags
+}
+
+type upstreamTextFilter struct {
+	search       bool
+	rawSearch    string
+	cleanSearch  string
+	replyCleaner *protocol.ReplyCleaner
+	output       *strings.Builder
+	delta        func(string) error
+}
+
+func newUpstreamTextFilter(stripTags []string, search bool, output *strings.Builder, delta func(string) error) *upstreamTextFilter {
+	return &upstreamTextFilter{
+		search:       search,
+		replyCleaner: protocol.NewReplyCleaner(stripTags),
+		output:       output,
+		delta:        delta,
+	}
+}
+
+func (f *upstreamTextFilter) Write(value string) error {
+	if f.search {
+		f.rawSearch += value
+		next := protocol.CleanSearchText(f.rawSearch)
+		if !strings.HasPrefix(next, f.cleanSearch) {
+			return nil
+		}
+		value = strings.TrimPrefix(next, f.cleanSearch)
+		f.cleanSearch = next
+		if value == "" {
+			return nil
+		}
+	}
+	cleaned := f.replyCleaner.Write(value)
+	if cleaned == "" {
+		return nil
+	}
+	f.output.WriteString(cleaned)
+	if f.delta != nil {
+		return f.delta(cleaned)
+	}
+	return nil
+}
+
+func (f *upstreamTextFilter) Flush() error {
+	tail := f.replyCleaner.Flush()
+	if tail == "" {
+		return nil
+	}
+	f.output.WriteString(tail)
+	if f.delta != nil {
+		return f.delta(tail)
+	}
+	return nil
 }
 
 func (s *AIService) PrepareMessages(messages []map[string]any) []map[string]any {

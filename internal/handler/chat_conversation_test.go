@@ -342,3 +342,112 @@ func TestChatCompletionsReturnsSearchCitationsInSyncAndStreamResponses(t *testin
 		t.Fatalf("stream annotations = %#v, want 3 items; body:\n%s", streamAnnotations, w.Body.String())
 	}
 }
+
+func TestChatCompletionsStripsConfiguredTagsAndConvertsLinks(t *testing.T) {
+	chunks := []string{
+		"MCP 是开放协议 ",
+		"<Ci",
+		`te id="1"/>`,
+		"。\n详情见 <Li",
+		`nk url="https://modelcontextprotocol.io/" `,
+		`title="Model Context Protocol（MCP）"/>`,
+		" <my",
+		"tag>需要隐藏</my",
+		"tag>",
+		"<Cite>也要删除</Cite>。",
+	}
+	wantText := "MCP 是开放协议。\n详情见 [Model Context Protocol（MCP）](https://modelcontextprotocol.io/)。"
+
+	repo, err := repository.Open("sqlite:///" + filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	email := "user@example.com"
+	token := makeHandlerTestJWT(email)
+	if _, _, err := repo.SaveAccounts(context.Background(), []repository.Account{
+		{AccessToken: token, RefreshToken: "refresh-1", Email: &email, AccountID: "acc-1", Type: "plus", Status: "正常", CreatedAt: "2026-11-30T00:00:00Z"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		APIKey:       "test-key",
+		DefaultModel: "auto",
+		MaxUploadMB:  50,
+		StripTags:    []string{"Cite", "mytag"},
+		Cache:        config.CacheSettings{NormalizeMessages: true, DropAdjacentDuplicates: true},
+	}
+	accounts := service.NewAccountService(repo, cfg)
+	catalog := service.NewCatalogService(accounts, cfg)
+	ai := service.NewAIService(accounts, catalog, nil, cfg).WithConversationRunner(func(ctx context.Context, token string, accountID string, cfg *config.Config, req chatgpt.ConversationRequest) (chatgpt.ConversationResult, error) {
+		if req.Delta != nil {
+			for _, chunk := range chunks {
+				if err := req.Delta(chunk); err != nil {
+					return chatgpt.ConversationResult{}, err
+				}
+			}
+		}
+		return chatgpt.ConversationResult{
+			ConversationID: "cgpt-clean-1",
+			MessageID:      "asst-clean-1",
+		}, nil
+	})
+	gin.SetMode(gin.TestMode)
+	customEngine := gin.New()
+	customEngine.POST("/v1/chat/completions", NewAIHandler(ai).chat)
+
+	// 1. Non-streaming
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"mcp"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Conversation-Id", "conv-clean-sync")
+	req.Header.Set("X-Assistant-Message-Id", "msg-1")
+	w := httptest.NewRecorder()
+	customEngine.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("sync status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var syncResp map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &syncResp); err != nil {
+		t.Fatal(err)
+	}
+	gotSync := syncResp["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)["content"]
+	if gotSync != wantText {
+		t.Fatalf("sync content = %q, want %q", gotSync, wantText)
+	}
+
+	// 2. Streaming
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","stream":true,"messages":[{"role":"user","content":"mcp"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Conversation-Id", "conv-clean-stream")
+	req.Header.Set("X-Assistant-Message-Id", "msg-2")
+	w = httptest.NewRecorder()
+	customEngine.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("stream status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var streamed strings.Builder
+	for _, line := range strings.Split(w.Body.String(), "\n") {
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		payload := strings.TrimPrefix(line, "data: ")
+		if payload == "[DONE]" {
+			continue
+		}
+		var chunk map[string]any
+		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+			t.Fatalf("invalid SSE JSON %q: %v", payload, err)
+		}
+		choices, _ := chunk["choices"].([]any)
+		if len(choices) == 0 {
+			continue
+		}
+		delta, _ := choices[0].(map[string]any)["delta"].(map[string]any)
+		if content, ok := delta["content"].(string); ok {
+			streamed.WriteString(content)
+		}
+	}
+	if streamed.String() != wantText {
+		t.Fatalf("streamed content = %q, want %q\nbody:\n%s", streamed.String(), wantText, w.Body.String())
+	}
+}

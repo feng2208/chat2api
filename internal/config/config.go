@@ -25,6 +25,7 @@ type Config struct {
 	Cache          CacheSettings   `yaml:"chat_completion_cache" json:"chat_completion_cache"`
 	MaxUploadMB    int64           `yaml:"max_upload_mb" json:"max_upload_mb"`
 	Debug          bool            `yaml:"debug" json:"debug"`
+	StripTags      []string        `yaml:"strip_tags" json:"strip_tags"`
 	Port           string          `yaml:"-" json:"-"`
 	Bind           string          `yaml:"-" json:"-"`
 	Version        string          `yaml:"-" json:"-"`
@@ -79,6 +80,7 @@ func Load(path string) (*Config, error) {
 		DefaultModel:   "auto",
 		ThinkingEffort: "auto",
 		MaxUploadMB:    50,
+		StripTags:      []string{"Cite"},
 		Port:           "3000",
 		Version:        "0.0.0",
 		Account:        AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: true},
