@@ -59,3 +59,61 @@ func SearchAnnotations(text string) []map[string]any {
 	}
 	return result
 }
+
+type SearchCitation struct {
+	URL         string `json:"url"`
+	Title       string `json:"title"`
+	SourceName  string `json:"source_name,omitempty"`
+	Attribution string `json:"attribution,omitempty"`
+	Snippet     string `json:"snippet,omitempty"`
+}
+
+func SearchAnnotationsFromCitations(text string, citations []SearchCitation) []map[string]any {
+	result := make([]map[string]any, 0, len(citations))
+	seen := make(map[string]bool, len(citations))
+	for _, citation := range citations {
+		link := strings.TrimSpace(citation.URL)
+		if link == "" || seen[link] {
+			continue
+		}
+		seen[link] = true
+		title := cleanCitationText(citation.Title)
+		if title == "" {
+			title = cleanCitationText(citation.SourceName)
+		}
+		if title == "" {
+			title = cleanCitationText(citation.Attribution)
+		}
+		if title == "" {
+			title = link
+		}
+		startIndex, endIndex := 0, 0
+		if idx := strings.Index(text, link); idx >= 0 {
+			startIndex = utf8.RuneCountInString(text[:idx])
+			endIndex = utf8.RuneCountInString(text[:idx+len(link)])
+		}
+		result = append(result, map[string]any{
+			"type": "url_citation",
+			"url_citation": map[string]any{
+				"url":         link,
+				"title":       title,
+				"start_index": startIndex,
+				"end_index":   endIndex,
+			},
+		})
+	}
+	return result
+}
+
+func SearchURLAnnotations(text string) []map[string]any {
+	annotations := SearchAnnotations(text)
+	items := make([]map[string]any, 0, len(annotations))
+	for _, annotation := range annotations {
+		items = append(items, map[string]any{"type": "url_citation", "url_citation": annotation})
+	}
+	return items
+}
+
+func cleanCitationText(value string) string {
+	return strings.TrimSpace(strings.ReplaceAll(value, "\u00a0", " "))
+}

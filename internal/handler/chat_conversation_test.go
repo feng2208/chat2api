@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/basketikun/chatgpt2api/internal/config"
+	"github.com/basketikun/chatgpt2api/internal/protocol"
 	"github.com/basketikun/chatgpt2api/internal/repository"
 	"github.com/basketikun/chatgpt2api/internal/service"
 	chatgpt "github.com/basketikun/chatgpt2api/internal/upstream"
@@ -237,5 +238,107 @@ func TestChatCompletionsRequiresHeadersAndContinuityAndStripsTools(t *testing.T)
 	engine.ServeHTTP(w, req)
 	if w.Code != http.StatusConflict {
 		t.Fatalf("disabled pinned account status = %d, want 409, body = %s", w.Code, w.Body.String())
+	}
+}
+
+func TestChatCompletionsReturnsSearchCitationsInSyncAndStreamResponses(t *testing.T) {
+	citations := []protocol.SearchCitation{
+		{
+			URL:         "https://developer.android.com/latest-updates/",
+			Title:       "Android latest updates \u00a0|\u00a0 Latest updates \u00a0|\u00a0 Android Developers",
+			SourceName:  "Android Developers",
+			Attribution: "developer.android.com",
+		},
+		{
+			URL:         "https://developer.android.com/about/versions/18/release-notes",
+			Title:       "Release notes \u00a0|\u00a0 Android Developers",
+			SourceName:  "Android Developers",
+			Attribution: "developer.android.com",
+		},
+		{
+			URL:         "https://mobile-vitals.com/platform/android/latest-version",
+			Title:       "Latest Android Version: 17 (Dec 2026) | Mobile Vitals",
+			SourceName:  "Mobile Vitals",
+			Attribution: "mobile-vitals.com",
+		},
+	}
+	turn := 0
+	engine, _ := setupChatHandlerTest(t, func(ctx context.Context, token string, accountID string, cfg *config.Config, req chatgpt.ConversationRequest) (chatgpt.ConversationResult, error) {
+		turn++
+		if req.Delta != nil {
+			if err := req.Delta("Android 17 is out."); err != nil {
+				return chatgpt.ConversationResult{}, err
+			}
+		}
+		return chatgpt.ConversationResult{
+			ConversationID: "cgpt-search-1",
+			MessageID:      "asst-" + string(rune('0'+turn)),
+			Citations:      citations,
+		}, nil
+	})
+
+	// 1. Non-streaming response includes choices[0].message.annotations
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"latest android"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Conversation-Id", "conv-sync-citations")
+	req.Header.Set("X-Assistant-Message-Id", "msg-1")
+	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("sync status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var syncResp map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &syncResp); err != nil {
+		t.Fatal(err)
+	}
+	msg := syncResp["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)
+	annotations, ok := msg["annotations"].([]any)
+	if !ok || len(annotations) != 3 {
+		t.Fatalf("sync annotations = %#v, want 3 items", msg["annotations"])
+	}
+	first := annotations[0].(map[string]any)
+	if first["type"] != "url_citation" {
+		t.Fatalf("annotation type = %v, want url_citation", first["type"])
+	}
+	firstCitation := first["url_citation"].(map[string]any)
+	if firstCitation["url"] != "https://developer.android.com/latest-updates/" ||
+		firstCitation["title"] != "Android latest updates  |  Latest updates  |  Android Developers" {
+		t.Fatalf("unexpected sync citation: %#v", firstCitation)
+	}
+
+	// 2. Streaming response emits delta.annotations chunk before finish_reason=stop
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","stream":true,"messages":[{"role":"user","content":"latest android"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Conversation-Id", "conv-stream-citations")
+	req.Header.Set("X-Assistant-Message-Id", "msg-2")
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("stream status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var streamAnnotations []any
+	for _, line := range strings.Split(w.Body.String(), "\n") {
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		payload := strings.TrimPrefix(line, "data: ")
+		if payload == "[DONE]" {
+			continue
+		}
+		var chunk map[string]any
+		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+			t.Fatalf("invalid SSE JSON %q: %v", payload, err)
+		}
+		choices, _ := chunk["choices"].([]any)
+		if len(choices) == 0 {
+			continue
+		}
+		delta, _ := choices[0].(map[string]any)["delta"].(map[string]any)
+		if anns, ok := delta["annotations"].([]any); ok {
+			streamAnnotations = anns
+		}
+	}
+	if len(streamAnnotations) != 3 {
+		t.Fatalf("stream annotations = %#v, want 3 items; body:\n%s", streamAnnotations, w.Body.String())
 	}
 }

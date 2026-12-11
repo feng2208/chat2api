@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/basketikun/chatgpt2api/internal/config"
+	"github.com/basketikun/chatgpt2api/internal/protocol"
 	http "github.com/bogdanfinn/fhttp"
 	tls_client "github.com/bogdanfinn/tls-client"
 	"github.com/bogdanfinn/tls-client/profiles"
@@ -214,6 +215,7 @@ type ConversationRequest struct {
 type ConversationResult struct {
 	ConversationID string
 	MessageID      string
+	Citations      []protocol.SearchCitation
 }
 
 func (u *OpenAIBackendAPI) RunConversation(ctx context.Context, req ConversationRequest) (ConversationResult, error) {
@@ -273,19 +275,19 @@ func (u *OpenAIBackendAPI) RunConversation(ctx context.Context, req Conversation
 		u.writeDebug(fmt.Sprintf("[UPSTREAM SSE START] POST /backend-api/f/conversation (HTTP %d)\n", response.StatusCode))
 		onSSELine = u.logUpstreamSSELine
 	}
-	resolvedConversationID, messageID, err := readConversationSSEWithDebug(response.Body, req.Delta, req.RequireText, onSSELine, req.Created)
+	resolvedConversationID, messageID, citations, err := readConversationSSEResult(response.Body, req.Delta, req.RequireText, onSSELine, req.Created)
 	if resolvedConversationID == "" {
 		resolvedConversationID = conversationID
 	}
 	if err != nil {
-		return ConversationResult{ConversationID: resolvedConversationID, MessageID: messageID}, err
+		return ConversationResult{ConversationID: resolvedConversationID, MessageID: messageID, Citations: citations}, err
 	}
 	if messageID == "" && resolvedConversationID != "" {
 		if detail, detailErr := u.Conversation(ctx, resolvedConversationID); detailErr == nil {
 			messageID = latestMessageID(detail)
 		}
 	}
-	return ConversationResult{ConversationID: resolvedConversationID, MessageID: messageID}, nil
+	return ConversationResult{ConversationID: resolvedConversationID, MessageID: messageID, Citations: citations}, nil
 }
 
 // startConversationWithMessage also returns the assistant message id, letting

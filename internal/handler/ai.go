@@ -141,7 +141,7 @@ func (h *AIHandler) chat(c *gin.Context) {
 			Effort:                     effort,
 			Search:                     search,
 		}
-		_, err := h.service.TextWithConversation(c.Request.Context(), turn, func(delta string) error {
+		result, err := h.service.TextWithConversationResult(c.Request.Context(), turn, func(delta string) error {
 			ensureSSE()
 			output.WriteString(delta)
 			writeSSE(c, gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]string{"content": delta}, "finish_reason": nil}}})
@@ -155,6 +155,9 @@ func (h *AIHandler) chat(c *gin.Context) {
 			writeSSE(c, gin.H{"error": gin.H{"message": err.Error(), "type": "upstream_error"}})
 		} else {
 			ensureSSE()
+			if annotations := chatSearchAnnotations(output.String(), result.Citations, search); len(annotations) > 0 {
+				writeSSE(c, gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{"annotations": annotations}, "finish_reason": nil}}})
+			}
 			writeSSE(c, gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}})
 			if includeUsage {
 				writeSSE(c, gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{}, "usage": service.CompletionUsage(messages, output.String(), model)})
@@ -165,7 +168,7 @@ func (h *AIHandler) chat(c *gin.Context) {
 		return
 	}
 	id, created := service.NewID("chatcmpl-"), time.Now().Unix()
-	text, err := h.service.TextWithConversation(c.Request.Context(), service.ConversationTurn{
+	result, err := h.service.TextWithConversationResult(c.Request.Context(), service.ConversationTurn{
 		ExternalID:                 conversationKey,
 		AssistantMessageID:         assistantMessageID,
 		PreviousAssistantMessageID: previousAssistantMessageID,
@@ -178,23 +181,26 @@ func (h *AIHandler) chat(c *gin.Context) {
 		writeTextError(c, err)
 		return
 	}
-	message := gin.H{"role": "assistant", "content": text}
+	message := gin.H{"role": "assistant", "content": result.Text}
+	if annotations := chatSearchAnnotations(result.Text, result.Citations, search); len(annotations) > 0 {
+		message["annotations"] = annotations
+	}
 	response := gin.H{
 		"id": id, "object": "chat.completion", "created": created, "model": model,
 		"choices": []any{map[string]any{"index": 0, "message": message, "finish_reason": "stop"}},
-		"usage":   service.CompletionUsage(messages, text, model),
-	}
-	if search {
-		annotations := protocol.SearchAnnotations(text)
-		if len(annotations) > 0 {
-			items := make([]gin.H, 0, len(annotations))
-			for _, annotation := range annotations {
-				items = append(items, gin.H{"type": "url_citation", "url_citation": annotation})
-			}
-			message["annotations"] = items
-		}
+		"usage":   service.CompletionUsage(messages, result.Text, model),
 	}
 	c.JSON(http.StatusOK, response)
+}
+
+func chatSearchAnnotations(text string, citations []protocol.SearchCitation, search bool) []map[string]any {
+	if len(citations) > 0 {
+		return protocol.SearchAnnotationsFromCitations(text, citations)
+	}
+	if search {
+		return protocol.SearchURLAnnotations(text)
+	}
+	return nil
 }
 
 func (h *AIHandler) responses(c *gin.Context) {

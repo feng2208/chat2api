@@ -81,3 +81,34 @@ func TestReadConversationSSEStickyChannelWhenPatchesOmitC(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
+
+func TestReadConversationSSEResultExtractsAC3SearchResultGroups(t *testing.T) {
+	ac3Patch := `{"p":"","o":"patch","v":[{"p":"/message/metadata","o":"append","v":{"can_save":true,"is_complete":true,"finish_details":{"type":"stop","stop_tokens":[200002]},"search_result_groups":[{"type":"search_result_group","domain":"developer.android.com","entries":[{"type":"search_result","url":"https://developer.android.com/latest-updates/","title":"Android latest updates \u00a0|\u00a0 Latest updates \u00a0|\u00a0 Android Developers","snippet":"","ref_id":{"turn_index":977707,"ref_type":"search","ref_index":0},"pub_date":null,"result_type":"web","source_name":"Android Developers","attribution":"developer.android.com"},{"type":"search_result","url":"https://developer.android.com/about/versions/18/release-notes","title":"Release notes \u00a0|\u00a0 Android Developers","snippet":"","ref_id":{"turn_index":977707,"ref_type":"search","ref_index":13},"pub_date":1796256000.0,"result_type":"web","source_name":"Android Developers","attribution":"developer.android.com"}]},{"type":"search_result_group","domain":"mobile-vitals.com","entries":[{"type":"search_result","url":"https://mobile-vitals.com/platform/android/latest-version","title":"Latest Android Version: 17 (Dec 2026) | Mobile Vitals","snippet":"","ref_id":{"turn_index":977707,"ref_type":"search","ref_index":10},"pub_date":null,"result_type":"web","source_name":"Mobile Vitals","attribution":"mobile-vitals.com"}]}]}}]}`
+	stream := strings.Join([]string{
+		`data: {"v":{"message":{"id":"tool-web","author":{"role":"tool","name":"web.run"},"metadata":{"search_result_groups":[{"domain":"unused.example","entries":[{"url":"https://unused.example/raw","title":"Unused Raw Result"}]}]},"recipient":"all"},"conversation_id":"conv-ac3"},"c":5}` + "\n\n",
+		`data: {"v":{"message":{"id":"assistant-ac3","author":{"role":"assistant"},"content":{"content_type":"text","parts":["Android 17 "]},"status":"in_progress","metadata":{},"recipient":"all","channel":"final"},"conversation_id":"conv-ac3"},"c":8}` + "\n\n",
+		`data: {"o":"patch","v":[{"p":"/message/content/parts/0","o":"append","v":"is the latest version."}]}` + "\n\n",
+		"data: " + ac3Patch + "\n\n",
+		"data: [DONE]\n\n",
+	}, "")
+
+	var text strings.Builder
+	convID, msgID, citations, err := readConversationSSEResult(strings.NewReader(stream), func(value string) error {
+		text.WriteString(value)
+		return nil
+	}, true, nil)
+	if err != nil {
+		t.Fatalf("readConversationSSEResult: %v", err)
+	}
+	if convID != "conv-ac3" || msgID != "assistant-ac3" || text.String() != "Android 17 is the latest version." {
+		t.Fatalf("unexpected result: conv=%q msg=%q text=%q", convID, msgID, text.String())
+	}
+	if len(citations) != 3 {
+		t.Fatalf("len(citations) = %d, want 3: %#v", len(citations), citations)
+	}
+	if citations[0].URL != "https://developer.android.com/latest-updates/" ||
+		citations[1].URL != "https://developer.android.com/about/versions/18/release-notes" ||
+		citations[2].URL != "https://mobile-vitals.com/platform/android/latest-version" {
+		t.Fatalf("unexpected citations: %#v", citations)
+	}
+}

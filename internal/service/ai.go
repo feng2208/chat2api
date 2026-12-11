@@ -160,18 +160,28 @@ type ConversationTurn struct {
 	Search                     bool
 }
 
+type ConversationOutput struct {
+	Text      string
+	Citations []protocol.SearchCitation
+}
+
 func (s *AIService) TextWithConversation(ctx context.Context, turn ConversationTurn, delta func(string) error) (string, error) {
+	out, err := s.TextWithConversationResult(ctx, turn, delta)
+	return out.Text, err
+}
+
+func (s *AIService) TextWithConversationResult(ctx context.Context, turn ConversationTurn, delta func(string) error) (ConversationOutput, error) {
 	turn.ExternalID = strings.TrimSpace(turn.ExternalID)
 	if turn.ExternalID == "" {
-		return "", errors.New("X-Conversation-Id header is required")
+		return ConversationOutput{}, errors.New("X-Conversation-Id header is required")
 	}
 	turn.AssistantMessageID = strings.TrimSpace(turn.AssistantMessageID)
 	if turn.AssistantMessageID == "" {
-		return "", errors.New("X-Assistant-Message-Id header is required")
+		return ConversationOutput{}, errors.New("X-Assistant-Message-Id header is required")
 	}
 	turn.PreviousAssistantMessageID = strings.TrimSpace(turn.PreviousAssistantMessageID)
 	if s.repo == nil {
-		return "", errors.New("conversation repository is not configured")
+		return ConversationOutput{}, errors.New("conversation repository is not configured")
 	}
 	modelName := turn.Model
 	if modelName == "" {
@@ -186,7 +196,7 @@ func (s *AIService) TextWithConversation(ctx context.Context, turn ConversationT
 		var err error
 		accountTypes, err = s.catalog.AccountTypesForModel(ctx, backendModel)
 		if err != nil {
-			return "", err
+			return ConversationOutput{}, err
 		}
 	}
 	unlock := s.lockConversation(turn.ExternalID)
@@ -194,22 +204,23 @@ func (s *AIService) TextWithConversation(ctx context.Context, turn ConversationT
 
 	binding, bindErr := s.repo.ConversationByExternalID(ctx, turn.ExternalID)
 	if bindErr != nil && !errors.Is(bindErr, repository.ErrNotFound) {
-		return "", bindErr
+		return ConversationOutput{}, bindErr
 	}
 	if errors.Is(bindErr, repository.ErrNotFound) {
 		if turn.PreviousAssistantMessageID != "" {
-			return "", fmt.Errorf("%w: conversation %q has no prior record for X-Previous-Assistant-Message-Id %q", ErrConversationMismatch, turn.ExternalID, turn.PreviousAssistantMessageID)
+			return ConversationOutput{}, fmt.Errorf("%w: conversation %q has no prior record for X-Previous-Assistant-Message-Id %q", ErrConversationMismatch, turn.ExternalID, turn.PreviousAssistantMessageID)
 		}
 		return s.startBoundConversation(ctx, turn.ExternalID, turn.AssistantMessageID, backendModel, accountTypes, turn.Messages, turn.Effort, turn.Search, delta)
 	}
 	if turn.PreviousAssistantMessageID == "" || turn.PreviousAssistantMessageID != binding.LastAssistantMessageID {
-		return "", fmt.Errorf("%w: expected X-Previous-Assistant-Message-Id %q, got %q", ErrConversationMismatch, binding.LastAssistantMessageID, turn.PreviousAssistantMessageID)
+		return ConversationOutput{}, fmt.Errorf("%w: expected X-Previous-Assistant-Message-Id %q, got %q", ErrConversationMismatch, binding.LastAssistantMessageID, turn.PreviousAssistantMessageID)
 	}
 	return s.continueBoundConversation(ctx, binding, turn.AssistantMessageID, backendModel, accountTypes, turn.Messages, turn.Effort, turn.Search, delta)
 }
 
-func (s *AIService) startBoundConversation(ctx context.Context, externalID string, assistantMessageID string, backendModel string, accountTypes map[string]bool, messages []map[string]any, effort string, search bool, delta func(string) error) (string, error) {
+func (s *AIService) startBoundConversation(ctx context.Context, externalID string, assistantMessageID string, backendModel string, accountTypes map[string]bool, messages []map[string]any, effort string, search bool, delta func(string) error) (ConversationOutput, error) {
 	output := strings.Builder{}
+	var citations []protocol.SearchCitation
 	var err error
 	attempted := map[string]bool{}
 	runner := s.conversationRunner()
@@ -264,8 +275,9 @@ func (s *AIService) startBoundConversation(ctx context.Context, externalID strin
 		err = runErr
 		if err == nil {
 			s.accounts.MarkTextUsed(ctx, token)
+			citations = result.Citations
 			if result.ConversationID == "" {
-				return output.String(), errors.New("upstream did not return conversation_id")
+				return ConversationOutput{Text: output.String(), Citations: citations}, errors.New("upstream did not return conversation_id")
 			}
 			if _, saveErr := s.repo.SaveConversation(ctx, repository.Conversation{
 				ExternalID:             externalID,
@@ -274,7 +286,7 @@ func (s *AIService) startBoundConversation(ctx context.Context, externalID strin
 				LastAssistantMessageID: assistantMessageID,
 				AccountEmail:           email,
 			}); saveErr != nil {
-				return output.String(), saveErr
+				return ConversationOutput{Text: output.String(), Citations: citations}, saveErr
 			}
 			break
 		}
@@ -289,20 +301,20 @@ func (s *AIService) startBoundConversation(ctx context.Context, externalID strin
 		}
 		s.accounts.RemoveInvalid(ctx, token)
 	}
-	return output.String(), err
+	return ConversationOutput{Text: output.String(), Citations: citations}, err
 }
 
-func (s *AIService) continueBoundConversation(ctx context.Context, binding repository.Conversation, assistantMessageID string, backendModel string, accountTypes map[string]bool, messages []map[string]any, effort string, search bool, delta func(string) error) (string, error) {
+func (s *AIService) continueBoundConversation(ctx context.Context, binding repository.Conversation, assistantMessageID string, backendModel string, accountTypes map[string]bool, messages []map[string]any, effort string, search bool, delta func(string) error) (ConversationOutput, error) {
 	token, err := s.accounts.PinnedTextToken(ctx, binding.AccountEmail, accountTypes, backendModel)
 	if err != nil {
-		return "", err
+		return ConversationOutput{}, err
 	}
 	runner := s.conversationRunner()
 	refreshedTried := false
 	for {
 		account, accountErr := s.accounts.Account(ctx, token)
 		if accountErr != nil {
-			return "", fmt.Errorf("%w: %v", ErrPinnedAccountUnavailable, accountErr)
+			return ConversationOutput{}, fmt.Errorf("%w: %v", ErrPinnedAccountUnavailable, accountErr)
 		}
 		output := strings.Builder{}
 		emitted := false
@@ -346,14 +358,14 @@ func (s *AIService) continueBoundConversation(ctx context.Context, binding repos
 			}
 			binding.LastAssistantMessageID = assistantMessageID
 			if _, saveErr := s.repo.SaveConversation(ctx, binding); saveErr != nil {
-				return output.String(), saveErr
+				return ConversationOutput{Text: output.String(), Citations: result.Citations}, saveErr
 			}
-			return output.String(), nil
+			return ConversationOutput{Text: output.String(), Citations: result.Citations}, nil
 		}
 		s.accounts.RecordTextError(ctx, token, runErr)
 		slog.Warn("upstream bound conversation failed", "account", binding.AccountEmail, "model", backendModel, "external_id", binding.ExternalID, "response_started", emitted, "error", runErr)
 		if emitted || !invalidTokenError(runErr) {
-			return output.String(), runErr
+			return ConversationOutput{Text: output.String(), Citations: result.Citations}, runErr
 		}
 		if !refreshedTried {
 			refreshedTried = true
@@ -364,7 +376,7 @@ func (s *AIService) continueBoundConversation(ctx context.Context, binding repos
 			}
 		}
 		s.accounts.RemoveInvalid(ctx, token)
-		return output.String(), fmt.Errorf("%w: %v", ErrPinnedAccountUnavailable, runErr)
+		return ConversationOutput{Text: output.String(), Citations: result.Citations}, fmt.Errorf("%w: %v", ErrPinnedAccountUnavailable, runErr)
 	}
 }
 

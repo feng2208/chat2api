@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/basketikun/chatgpt2api/internal/protocol"
 	"github.com/google/uuid"
 	_ "golang.org/x/image/bmp"
 	_ "golang.org/x/image/tiff"
@@ -120,6 +121,11 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 }
 
 func readConversationSSEWithDebug(reader io.Reader, delta func(string) error, requireText bool, onLine func(string), createdCallbacks ...func(string) error) (string, string, error) {
+	conversationID, messageID, _, err := readConversationSSEResult(reader, delta, requireText, onLine, createdCallbacks...)
+	return conversationID, messageID, err
+}
+
+func readConversationSSEResult(reader io.Reader, delta func(string) error, requireText bool, onLine func(string), createdCallbacks ...func(string) error) (string, string, []protocol.SearchCitation, error) {
 	var created func(string) error
 	if len(createdCallbacks) > 0 {
 		created = createdCallbacks[0]
@@ -133,6 +139,9 @@ func readConversationSSEWithDebug(reader io.Reader, delta func(string) error, re
 	started, createdSent := false, false
 	hasActiveChannel, activeChannel := false, 0
 	hasTargetChannel, targetChannel := false, 0
+	var targetCitations []protocol.SearchCitation
+	var patchCitations []protocol.SearchCitation
+	var toolCitations []protocol.SearchCitation
 	for scanner.Scan() {
 		line := scanner.Text()
 		if onLine != nil {
@@ -179,7 +188,7 @@ func readConversationSSEWithDebug(reader io.Reader, delta func(string) error, re
 			createdSent = true
 			if created != nil {
 				if err := created(conversationID); err != nil {
-					return conversationID, messageID, err
+					return conversationID, messageID, selectCitations(targetCitations, patchCitations, toolCitations), err
 				}
 			}
 		}
@@ -203,15 +212,29 @@ func readConversationSSEWithDebug(reader io.Reader, delta func(string) error, re
 				hasTargetChannel = true
 				targetChannel = activeChannel
 			}
+			targetCitations = mergeEventCitations(targetCitations, extractMessageCitations(message), false)
 			if value := messageText(message); value != "" {
 				text = value
 			}
 		} else if started {
 			if hasTargetChannel && hasActiveChannel && activeChannel != targetChannel {
+				if items, replace := extractPatchCitations(event); len(items) > 0 {
+					patchCitations = mergeEventCitations(patchCitations, items, replace)
+				} else if items := extractAnyMessageCitations(event); len(items) > 0 {
+					toolCitations = mergeEventCitations(toolCitations, items, false)
+				}
 				continue
+			}
+			if items, replace := extractPatchCitations(event); len(items) > 0 {
+				targetCitations = mergeEventCitations(targetCitations, items, replace)
 			}
 			text = applyConversationTextPatch(event, current)
 		} else {
+			if items, replace := extractPatchCitations(event); len(items) > 0 {
+				patchCitations = mergeEventCitations(patchCitations, items, replace)
+			} else if items := extractAnyMessageCitations(event); len(items) > 0 {
+				toolCitations = mergeEventCitations(toolCitations, items, false)
+			}
 			continue
 		}
 		if text == current {
@@ -224,17 +247,17 @@ func readConversationSSEWithDebug(reader io.Reader, delta func(string) error, re
 		current = text
 		if next != "" && delta != nil {
 			if err := delta(next); err != nil {
-				return conversationID, messageID, err
+				return conversationID, messageID, selectCitations(targetCitations, patchCitations, toolCitations), err
 			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return conversationID, messageID, err
+		return conversationID, messageID, selectCitations(targetCitations, patchCitations, toolCitations), err
 	}
 	if current == "" && requireText {
-		return conversationID, messageID, fmt.Errorf("ChatGPT SSE completed without assistant text: conversation_id=%s, events=%v, assistant_channels=%v, upstream_error=%s", defaultConversationID(conversationID), eventCounts, channels, defaultUpstreamError(upstreamError))
+		return conversationID, messageID, selectCitations(targetCitations, patchCitations, toolCitations), fmt.Errorf("ChatGPT SSE completed without assistant text: conversation_id=%s, events=%v, assistant_channels=%v, upstream_error=%s", defaultConversationID(conversationID), eventCounts, channels, defaultUpstreamError(upstreamError))
 	}
-	return conversationID, messageID, nil
+	return conversationID, messageID, selectCitations(targetCitations, patchCitations, toolCitations), nil
 }
 
 func imageMetadata(data []byte) (int, int, string, error) {
@@ -339,4 +362,142 @@ func applyConversationTextPatch(event map[string]any, current string) string {
 		}
 	}
 	return current
+}
+
+func selectCitations(target []protocol.SearchCitation, patch []protocol.SearchCitation, tool []protocol.SearchCitation) []protocol.SearchCitation {
+	if len(target) > 0 {
+		return target
+	}
+	if len(patch) > 0 {
+		return patch
+	}
+	if len(tool) > 0 {
+		return tool
+	}
+	return nil
+}
+
+func mergeEventCitations(existing []protocol.SearchCitation, incoming []protocol.SearchCitation, replace bool) []protocol.SearchCitation {
+	if len(incoming) == 0 {
+		return existing
+	}
+	var result []protocol.SearchCitation
+	if !replace {
+		result = append(result, existing...)
+	}
+	seen := make(map[string]bool, len(result)+len(incoming))
+	for _, item := range result {
+		if item.URL != "" {
+			seen[item.URL] = true
+		}
+	}
+	for _, item := range incoming {
+		if item.URL == "" || seen[item.URL] {
+			continue
+		}
+		seen[item.URL] = true
+		result = append(result, item)
+	}
+	return result
+}
+
+func extractAnyMessageCitations(event map[string]any) []protocol.SearchCitation {
+	candidates := []map[string]any{event}
+	if value, ok := event["v"].(map[string]any); ok {
+		candidates = append(candidates, value)
+	}
+	for _, candidate := range candidates {
+		if message, ok := candidate["message"].(map[string]any); ok {
+			if items := extractMessageCitations(message); len(items) > 0 {
+				return items
+			}
+		}
+	}
+	return nil
+}
+
+func extractMessageCitations(message map[string]any) []protocol.SearchCitation {
+	metadata, _ := message["metadata"].(map[string]any)
+	if metadata == nil {
+		return nil
+	}
+	return parseSearchResultGroups(metadata["search_result_groups"])
+}
+
+func extractPatchCitations(event map[string]any) ([]protocol.SearchCitation, bool) {
+	patchPath, _ := event["p"].(string)
+	op, _ := event["o"].(string)
+	switch patchPath {
+	case "/message/metadata":
+		if metadata, ok := event["v"].(map[string]any); ok {
+			items := parseSearchResultGroups(metadata["search_result_groups"])
+			return items, op == "replace"
+		}
+	case "/message/metadata/search_result_groups":
+		items := parseSearchResultGroups(event["v"])
+		return items, op == "replace"
+	}
+	if values, ok := event["v"].([]any); ok {
+		var collected []protocol.SearchCitation
+		replace := false
+		for _, raw := range values {
+			operation, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			items, opReplace := extractPatchCitations(operation)
+			if len(items) > 0 {
+				if opReplace {
+					collected = nil
+					replace = true
+				}
+				collected = mergeEventCitations(collected, items, false)
+			}
+		}
+		return collected, replace
+	}
+	return nil, false
+}
+
+func parseSearchResultGroups(raw any) []protocol.SearchCitation {
+	groups, ok := raw.([]any)
+	if !ok || len(groups) == 0 {
+		return nil
+	}
+	var citations []protocol.SearchCitation
+	seen := map[string]bool{}
+	for _, rawGroup := range groups {
+		group, ok := rawGroup.(map[string]any)
+		if !ok {
+			continue
+		}
+		entries, ok := group["entries"].([]any)
+		if !ok {
+			continue
+		}
+		for _, rawEntry := range entries {
+			entry, ok := rawEntry.(map[string]any)
+			if !ok {
+				continue
+			}
+			link, _ := entry["url"].(string)
+			link = strings.TrimSpace(link)
+			if link == "" || seen[link] {
+				continue
+			}
+			seen[link] = true
+			title, _ := entry["title"].(string)
+			sourceName, _ := entry["source_name"].(string)
+			attribution, _ := entry["attribution"].(string)
+			snippet, _ := entry["snippet"].(string)
+			citations = append(citations, protocol.SearchCitation{
+				URL:         link,
+				Title:       title,
+				SourceName:  sourceName,
+				Attribution: attribution,
+				Snippet:     snippet,
+			})
+		}
+	}
+	return citations
 }
